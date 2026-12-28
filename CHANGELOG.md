@@ -9,7 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 > Changes merged into `main` but not yet tagged.
->
+
+## [1.2.0] — 2026-12-28
+
 > **Before upgrading**, read "Changed": some files that used to give an
 > empty or partial document now raise a `ParserException`, and the
 > Markdown, XLS and XLSX outputs differ from those of 1.1.5.
@@ -1518,7 +1520,8 @@ Same code as 1.1.2, which only added the changelog entry above.
 
 ---
 
-[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.1.5...HEAD
+[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.2.0
 [1.1.5]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.5
 [1.1.4]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.4
 [1.1.3]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.3
