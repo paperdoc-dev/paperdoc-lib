@@ -6,12 +6,14 @@ namespace Paperdoc\Renderers;
 
 use Paperdoc\Contracts\DocumentInterface;
 use Paperdoc\Document\{Paragraph, Table};
+use Paperdoc\Exceptions\RendererException;
 
 /**
  * Renderer CSV natif.
  *
  * Stratégie : extrait les données tabulaires du document.
- * Les paragraphes deviennent des lignes à une seule colonne,
+ * Les paragraphes (et les titres, listes, blocs de code, citations et
+ * zones de texte) deviennent des lignes à une seule colonne,
  * les tableaux sont sérialisés ligne par ligne.
  */
 class CsvRenderer extends AbstractRenderer
@@ -19,6 +21,7 @@ class CsvRenderer extends AbstractRenderer
     private string $delimiter = ',';
     private string $enclosure = '"';
     private bool   $bom       = true;
+    private bool   $escapeFormulas = false;
 
     public function getFormat(): string { return 'csv'; }
 
@@ -47,6 +50,22 @@ class CsvRenderer extends AbstractRenderer
         return $this;
     }
 
+    /**
+     * Puts an apostrophe before the cells a spreadsheet would run as a
+     * formula: those starting with = + - @, a tab or a line break, unless
+     * they are numbers. To be turned on when the document comes from
+     * someone else and the file is meant for Excel or LibreOffice.
+     *
+     * Off by default because it changes the data: "@name" or "- item" get
+     * the apostrophe too, and whatever reads the file back sees it.
+     */
+    public function setEscapeFormulas(bool $escapeFormulas = true): static
+    {
+        $this->escapeFormulas = $escapeFormulas;
+
+        return $this;
+    }
+
     /* -------------------------------------------------------------
      | Render
      |------------------------------------------------------------- */
@@ -56,7 +75,7 @@ class CsvRenderer extends AbstractRenderer
         $handle = fopen('php://temp', 'r+');
 
         if ($handle === false) {
-            throw new \RuntimeException('Impossible d\'ouvrir le flux temporaire.');
+            throw new RendererException('Impossible d\'ouvrir le flux temporaire.');
         }
 
         if ($this->bom) {
@@ -64,11 +83,11 @@ class CsvRenderer extends AbstractRenderer
         }
 
         foreach ($document->getSections() as $section) {
-            foreach ($section->getElements() as $element) {
+            foreach ($this->flattenBlocks($section->getElements()) as $element) {
                 if ($element instanceof Table) {
                     foreach ($element->getRows() as $row) {
                         $cells = array_map(
-                            fn ($cell) => $cell->getPlainText(),
+                            fn ($cell) => $this->cellText($this->textOfCell($cell)),
                             $row->getCells()
                         );
                         fputcsv($handle, $cells, $this->delimiter, $this->enclosure, '', "\n");
@@ -77,7 +96,7 @@ class CsvRenderer extends AbstractRenderer
                     $text = $element->getPlainText();
 
                     if (trim($text) !== '') {
-                        fputcsv($handle, [$text], $this->delimiter, $this->enclosure, '', "\n");
+                        fputcsv($handle, [$this->cellText($text)], $this->delimiter, $this->enclosure, '', "\n");
                     }
                 }
             }
@@ -88,5 +107,14 @@ class CsvRenderer extends AbstractRenderer
         fclose($handle);
 
         return $content ?: '';
+    }
+
+    private function cellText(string $text): string
+    {
+        if ($this->escapeFormulas && $text !== '' && str_contains("=+-@\t\r\n", $text[0]) && ! is_numeric($text)) {
+            return "'" . $text;
+        }
+
+        return $text;
     }
 }
