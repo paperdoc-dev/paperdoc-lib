@@ -9,6 +9,287 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 > Changes merged into `main` but not yet tagged.
+>
+> **Before upgrading**, read "Changed": some files that used to give an
+> empty or partial document now raise a `ParserException`, and the
+> Markdown, XLS and XLSX outputs differ from those of 1.1.5.
+
+### Security
+
+- **Password-protected PDFs are really encrypted.** Text, images, fonts,
+  metadata and links stayed readable without the password, and
+  conforming readers could not open the file.
+- **An image source no longer embeds any file PHP can read.** The PDF,
+  DOCX, PPTX and HTML renderers only read regular local files of at most
+  64 MiB that really are images, judged by their content:
+  `![logo](/var/www/.env)` embeds nothing, and remote addresses, stream
+  wrappers and devices are never opened.
+  `Support\ImageSource::confineTo()` limits the lookups to one directory;
+  `setMaxBytes()` and `setMaxPixels()` lower the limits.
+- **HTML output** writes links that are relative, `#fragment`, `http`,
+  `https`, `mailto`, `tel` or `ftp`, and the text alone for any other
+  scheme (`javascript:`, `data:`, `file:`…). Colours, font names, sizes
+  and backgrounds that are not valid CSS values are left out: they could
+  inject declarations or load remote resources.
+- **Markdown output** escapes text a reader would take for markup, raw
+  HTML such as `<script>` included.
+- **DOCX, XLSX, PPTX — archive bombs and entity expansion.** An entry
+  that inflates to more than 256 MiB (`Support\Archive::setMaxEntryBytes()`)
+  or than the memory left is refused, and an XML part that declares a
+  `DOCTYPE` is never loaded.
+- **PDF, DOC, XLS, XLSX, DOCX — small files that exhausted the memory or
+  the CPU** (compressed streams nested or repeated thousands of times,
+  far-away cells, very dense markup, tags with thousands of attributes)
+  raise a `ParserException`, or are read within bounds, instead of ending
+  the process.
+- **Thumbnails.** A file named `.pdf` is handed to ImageMagick or
+  Ghostscript only when it is a PDF; Ghostscript always runs with
+  `-dSAFER`; LibreOffice runs without macros, without network access, and
+  on copies whose links to other files are removed. Both are stopped after
+  120 seconds (`ThumbnailGenerator::setTimeout()`, 0 for no limit).
+- **`source_file` in a document is not trusted.** Found in a JSON payload
+  or in Markdown front matter, it no longer makes `getThumbnail()` open
+  the file it names.
+- **LLM API keys** are removed from exception messages and stack traces.
+- **JPEG images in PDF** are copied without their Exif, XMP, IPTC and
+  comment data (location, embedded thumbnail…).
+- **CSV formulas.** `CsvRenderer::setEscapeFormulas()`, off by default,
+  neutralises the cells a spreadsheet application would run.
+
+### Added
+
+- `format` option (`Format|string`) of `open()`, `openBatch()` and
+  `convert()`, for files whose name does not tell their format, such as
+  uploads. The methods of `ThumbnailGenerator` accept it too.
+- `CsvParser::setMaxRows()` changes or removes the 10,000-row limit. A
+  document that was cut carries the metadata `csv_truncated` and
+  `csv_max_rows`.
+- `CsvParser` detects the delimiter (comma, semicolon, tab, pipe) unless
+  `setDelimiter()` was called, and reads Windows-1252 and UTF-16 files.
+- PDF tables honour `colspan` and `rowspan`.
+- PPTX output embeds pictures; PPT and PPTX output have one slide per
+  section, with their tables, headings and lists.
+- `PdfEngine`: `drawImageData()`, `drawPageBackgroundImageData()`,
+  `setParagraphDirection()`, `setKeepLeadingSpaces()`, `closeColumns()`,
+  `getMarkState()` and `translateSince()`.
+- `ParserFactory::getParserForExtension()`; `mkd` and `mdown` are listed
+  by `getSupportedExtensions()`; `htm`, `mkd` and `mdown` are accepted as
+  output formats.
+- OCR: `TesseractOcrProcessor::withTimeout()` and `availableLanguages()`,
+  `ProcessPool::isSupported()` and `getExitCodes()`,
+  `OcrTimeoutException`, Italian in language detection.
+- Laravel: `InteractsWithPaperdoc` accepts the `Format` enum, and options
+  for `openDocument()` and `convertDocument()`.
+
+### Changed
+
+- **Typed exceptions are now what the library throws.** The exception
+  classes documented since 0.x were never raised: parsers and renderers
+  threw bare `\RuntimeException`. Parsers (and the OLE2 reader) now throw
+  `ParserException`, renderers and the PDF font loader
+  `RendererException`, OCR and thumbnail failures `PaperdocException`.
+  Every class extends `\RuntimeException`, so existing `catch` blocks
+  keep working.
+- **A damaged file never surfaces as a native PHP error**
+  ([#12](https://github.com/paperdoc-dev/paperdoc-lib/issues/12)).
+  Anything a built-in parser did not anticipate — `TypeError`,
+  `ValueError`, a warning promoted to `ErrorException` by the host
+  framework — is reported as a `ParserException` carrying the original
+  error as `getPrevious()`. Renderers do the same with
+  `RendererException`.
+- **A file that cannot be read is reported instead of giving an empty
+  document**: an empty, truncated or ill-formed DOCX, XLSX or PPTX part
+  the text depends on, a `.doc`, `.xls` or `.ppt` that holds another kind
+  of document or is cut, a password-protected `.doc` or PDF. Optional
+  parts (styles, metadata…) are still skipped when they are damaged.
+- **A file that cannot be written is reported.** `save()` raises a
+  `RendererException` where several renderers returned normally after a
+  PHP warning. `XlsRenderer` refuses what the format cannot hold (65,536
+  rows, 256 columns, 32,767 characters per cell).
+- **Invalid document JSON raises `InvalidDocumentException`**, which names
+  the faulty key. Values of the wrong type, fractional levels and spans,
+  and dates that are not complete ISO 8601 dates are refused instead of
+  being defaulted, truncated or guessed.
+- **XLS and XLSX output keep as text what a number would alter** —
+  `01230`, `+33123456789`, `1e5`, identifiers of 16 digits or more.
+  Sheet names are cut by characters, never empty and always unique.
+- **CSV, XLS, XLSX, DOC, PPT and PPTX output write headings, lists, code
+  blocks, quotations and text zones** as paragraphs or rows, inside table
+  cells too, instead of leaving them out.
+- **Markdown output** follows CommonMark: significant characters are
+  escaped, children of a list item are indented by the width of its
+  marker (3 spaces under `1. `), destinations with spaces or parentheses
+  are written `<…>`, fences are longer than the backticks they enclose,
+  and a line break in a table cell is written `<br>`.
+- **Headings made by `Section::addHeading()` or read from a file** are now
+  in the table of contents and in the PDF outline; generated
+  `paperdoc-hN` anchors are renumbered accordingly.
+- **Automatic OCR leaves alone** a section that holds a table, a list, a
+  heading, a quotation, code or more than 60 characters of text. Titles
+  it recognises become headings instead of paragraphs starting with `## `.
+- **DOCX output** applies the page size and orientation of the first
+  section that sets one, instead of always US Letter.
+- **DOCX and PPTX input** no longer set a `rowspan` of 2 on vertically
+  merged cells: the continuation cells stay, so every row has the same
+  columns.
+- Saving over an existing DOCX, XLSX or PPTX file replaces it once the
+  document is rendered: a failure no longer costs the previous file.
+- `openString()` and `convertString()` no longer use the name of a
+  temporary file as title.
+- `registerParser()`: a registered parser always takes precedence, the
+  last one first, and no longer disables the built-in ones.
+- Laravel: a class that inherits `InteractsWithPaperdoc` from a parent
+  class and overrides one of its methods has to adopt the new signature.
+- `config/paperdoc.php` no longer lists settings nothing read
+  (`default_format`, `default_style`, `pdf`, `html`, `csv`). Published
+  copies keep working.
+- README: a section on untrusted input, and descriptions of exceptions,
+  CSV, OCR, images and configuration that match the code.
+
+### Fixed
+
+#### Reading PDF
+
+- **Text lost when several text objects share a line
+  ([#13](https://github.com/paperdoc-dev/paperdoc-lib/issues/13)).** Page
+  content was read line by line and only the first `BT … ET` of each
+  physical line was kept, so TCPDF output (`BT … ET BT … ET` on one line)
+  lost every other piece of text. Content streams are now read as the
+  sequence of tokens the PDF specification defines, whatever the way a
+  producer wraps its operators.
+- **`TypeError` on PDFs with an identity ToUnicode CMap** (mPDF and Dompdf
+  Unicode fonts). A `bfrange` covering U+D800–U+DFFF made `hexToUtf8()`
+  return `false` and aborted the whole document. Follow-up to
+  [#12](https://github.com/paperdoc-dev/paperdoc-lib/issues/12), whose
+  original crash site was already fixed in 1.1.x.
+- **Fonts and encodings.** Indirect and inherited `/Resources`, literal
+  strings and one-byte codes that go through a ToUnicode CMap, embedded
+  code space ranges, simple-font encodings, `/Differences` and TeX glyph
+  names are honoured: text no longer comes out as raw glyph codes.
+- **Words run together or split.** Spaces come from the gap measured with
+  the glyph widths of the font, not from kerning values; letter-spaced
+  titles are read as words.
+- **Reading order.** Rotated pages, pages scanned slightly askew and
+  sideways text are read in the direction of their text; superscripts and
+  subscripts stay on their line; Form XObjects are read where they are
+  drawn.
+- **File structure.** Objects are found in files whose cross-reference
+  table is wrong or missing, pages come in the order of the page tree,
+  and a file that is cut or damaged is read up to the damage. LZW, ASCII85,
+  ASCIIHex and RunLength streams, PNG and TIFF predictors are supported.
+- **Images** are returned for the pages that draw them, with their
+  palette, colour profile and transparency, instead of every image object
+  of the file.
+- **Tables and highlights.** Fewer false tables; a clipping path or a
+  stroked rectangle is no longer a highlight.
+- **Metadata** is decoded (PDFDocEncoding, UTF-16, escaped strings) and
+  read from the information dictionary only.
+
+#### Writing PDF
+
+- The runs of a paragraph flow on the same lines instead of each starting
+  a new one. Line breaks, tabs and indentation are kept.
+- Table rows grow with their content and continue on the next page; links,
+  footnotes and styles are kept in cells, list items and headings.
+- Footnotes never overlap the body, `{pages}` is the real number of pages,
+  and columns resume under full-width blocks.
+- Images use their natural size or proportions instead of 200×150, keep
+  their transparency, and are stored once however often they are drawn.
+- Files are no longer corrupt when the locale has a decimal comma
+  (`fr_FR`, `de_DE`…), and a document without content has one blank page.
+- Titles, authors and bookmarks accept any language; text copied from the
+  file gives ordinary spaces and the letters that were typed.
+- Justified text, `#RGB` and CSS colours, typographic spaces and hyphens
+  come out right.
+- Arabic: words with hamza, and Persian, Urdu, Kurdish, Pashto, Sindhi and
+  Uyghur letters join correctly; every line of a paragraph follows the
+  direction of the paragraph. Fonts without presentation forms give
+  detached letters instead of empty boxes.
+- Fonts are compressed, only the face in use of a collection is embedded,
+  and a damaged font raises a `RendererException`.
+
+#### DOCX
+
+- Input keeps the text of content controls, tracked insertions, text
+  boxes, fields and nested tables; line breaks and tabs; headings of
+  levels 5 and 6 and of localised versions of Word; list items whose
+  parent level is missing; and the place of page breaks. Strict Open XML
+  files and unusual part names are read.
+- Output stays valid whatever the text holds (control characters, invalid
+  UTF-8), numbers each ordered list on its own, gives every bookmark a
+  name of its own, writes the text of `TextZone`, and no longer modifies
+  the document it renders.
+
+#### XLSX, XLS and CSV
+
+- XLSX files written by openpyxl or pandas give their content instead of
+  an empty document; cells without a reference and formatted inline
+  strings are read; rows all have the same width.
+- XLS files with more than 8 KB of text are no longer garbled when read,
+  nor unreadable when they hold more than 64 KB of text when written.
+  Sheet names, code pages and the digits of numbers are right.
+- A `.csv` file is no longer read as one column after a `.tsv` file was
+  opened in the same process.
+
+#### DOC, PPT and PPTX
+
+- `.doc` files written by Word are read through their piece table: text
+  that is not Latin, tables and fields come out right. LibreOffice
+  displays the `.doc` files the library writes.
+- `.ppt` files written by the library are real presentations; reading one
+  gives one section per slide, without the prompts of the master.
+- PPTX input keeps line breaks, fields, merged cells and title levels;
+  output stays valid whatever the text holds and scales full slides down.
+- `.doc`, `.xls` and `.ppt` files above 6.8 MB are no longer written
+  corrupt, and a damaged OLE2 header no longer causes an endless loop.
+
+#### HTML and Markdown
+
+- HTML input: white space is collapsed as browsers do, nested styles add
+  up, text is no longer duplicated, every image is kept, `<script>` and
+  `<style>` are ignored, and the encoding is detected as browsers do.
+- HTML output: line breaks, indentation and the paragraphs of a cell are
+  visible, headings in the table of contents have an id, an id is never
+  given twice, and lengths do not depend on the locale.
+- Markdown input: emphasis follows CommonMark (`snake_case` and
+  `2 * 3 * 4` are left alone), images inside a paragraph are kept, code
+  fences are matched, `~~strikethrough~~`, autolinks, escapes and link
+  titles are read, and a line made only of `|` no longer loops forever.
+
+#### Model, OCR and thumbnails
+
+- The table of contents and the watermark survive a JSON round trip, and
+  `PageSetup::custom()` turns with `landscape()` and `portrait()`.
+- OCR: `process_timeout` applies to every run and stops the whole process
+  tree; workers inherit the environment; the noise filter keeps dates,
+  amounts, short lines and scripts other than Latin; version numbers,
+  phone numbers and IP addresses are no longer rewritten.
+- LLM: an answer with remarks around its JSON is accepted without paying
+  for the request again.
+- Thumbnails: TIFF files (the frame `$page` asks for), the first sheet of
+  a workbook, accented text, CSV encodings and hosts where `exec()` or
+  `ext-gd` is missing. Pictures too large for the memory, and files whose
+  content is not what their extension says, give `null`.
+- The `paperdoc` command works when installed through Composer.
+
+### Performance
+
+- PDF pages made of vector drawings are read three to five times faster,
+  and a drawing used many times is interpreted once.
+- XLSX files with many different texts, sections of the same name, tables
+  of contents and spelling dictionaries no longer take quadratic time.
+- PDF layout keeps less in memory, but takes about twice as long for
+  paragraphs of several runs and for very long tables, which it now
+  measures.
+
+### Internal
+
+- PHPStan (level max) is back to zero errors, without ignores.
+- Parsers and renderers share their handling of archives, XML, colours,
+  images, memory and sheet names (`Support\{Archive, Color, ImageSource,
+  Memory, Xml}`, `Support\Spreadsheet`), and reading PDF is split into a
+  content-stream lexer, an object reader, stream filters and an image
+  decoder in `Support\Pdf`.
 
 ## [1.1.5] — 2026-08-29
 
@@ -37,6 +318,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Fixed
 - **PdfParser** — stricter table detection to avoid false tables from multi-column prose and TOC layouts.
 - **PdfParser** — extract text highlights from background fill rectangles and `/Highlight` annotations into `TextStyle`.
+
+## [1.1.1] — 2026-08-29
+
+Same code as 1.1.2, which only added the changelog entry above.
 
 
 ## [1.1.0] — 2026-08-17
@@ -165,6 +450,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   characters fall back to `L`/`ON` as the standard prescribes.
 
 ---
+
+## [1.0.1] — 2026-07-16
+
+### Fixed
+
+- **MarkdownParser** — the target of an inline link is kept: the run of
+  `[text](url)` carries a `TextLink` with the URL instead of being only
+  styled as a link ([#11](https://github.com/paperdoc-dev/paperdoc-lib/pull/11)).
 
 ## [1.0.0] — 2026-07-15
 
@@ -1221,7 +1514,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.1.5...HEAD
+[1.1.5]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.5
+[1.1.4]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.4
+[1.1.3]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.3
+[1.1.2]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.2
+[1.1.1]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.1
+[1.1.0]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.0
+[1.0.1]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.0.1
 [1.0.0]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.0.0
 [0.8.3]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v0.8.3
 [0.8.2]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v0.8.2
