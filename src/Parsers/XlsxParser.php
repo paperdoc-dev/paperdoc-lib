@@ -8,7 +8,7 @@ use Paperdoc\Contracts\{DocumentInterface, ParserInterface};
 use Paperdoc\Document\{Document, Image, Paragraph, Section, Table, TableCell, TableRow, TextRun};
 use Paperdoc\Document\Style\TextStyle;
 use Paperdoc\Exceptions\ParserException;
-use Paperdoc\Support\{Archive, Memory};
+use Paperdoc\Support\{Archive, Memory, Xml};
 
 /**
  * Parser XLSX natif utilisant ZipArchive + XML.
@@ -820,8 +820,7 @@ class XlsxParser extends AbstractParser implements ParserInterface
             return $rels;
         }
 
-        foreach ($dom->getElementsByTagName('Relationship') as $rel) {
-            /** @var \DOMElement $rel */
+        foreach (Xml::elements($dom, 'Relationship') as $rel) {
             $id = $rel->getAttribute('Id');
             $target = $rel->getAttribute('Target');
 

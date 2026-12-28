@@ -8,7 +8,7 @@ use Paperdoc\Contracts\{DocumentInterface, ParserInterface};
 use Paperdoc\Document\{Document, Image, Paragraph, Section, Table, TableCell, TableRow, TextRun};
 use Paperdoc\Document\Style\{ParagraphStyle, TextStyle};
 use Paperdoc\Exceptions\ParserException;
-use Paperdoc\Support\Archive;
+use Paperdoc\Support\{Archive, Xml};
 
 /**
  * Parser PPTX natif utilisant ZipArchive + XML.
@@ -555,8 +555,7 @@ class PptxParser extends AbstractParser implements ParserInterface
             return $rels;
         }
 
-        foreach ($dom->getElementsByTagName('Relationship') as $rel) {
-            /** @var \DOMElement $rel */
+        foreach (Xml::elements($dom, 'Relationship') as $rel) {
             $id = $rel->getAttribute('Id');
             $target = $rel->getAttribute('Target');
 

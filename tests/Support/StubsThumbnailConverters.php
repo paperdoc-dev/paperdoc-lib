@@ -101,13 +101,15 @@ trait StubsThumbnailConverters
             $script,
         ));
 
+        // PHP writes its errors to the standard output here. The other one only
+        // has what the shell says of ImageMagick's own converters ("gs: not found").
         $command = [PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0'];
 
         foreach ($settings as $name => $value) {
             array_push($command, '-d', "{$name}={$value}");
         }
 
-        exec(implode(' ', array_map(escapeshellarg(...), [...$command, $file])) . ' 2>&1', $output);
+        exec(implode(' ', array_map(escapeshellarg(...), [...$command, $file])) . ' 2>/dev/null', $output);
 
         return implode("\n", $output);
     }

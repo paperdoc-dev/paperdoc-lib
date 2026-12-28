@@ -1108,7 +1108,7 @@ final class ThumbnailGenerator
             return null;
         }
 
-        foreach ($rels->getElementsByTagNameNS('*', 'Relationship') as $rel) {
+        foreach (Xml::elements($rels, 'Relationship') as $rel) {
             if (! str_contains($rel->getAttribute('Type'), '/thumbnail')) {
                 continue;
             }
@@ -1158,7 +1158,7 @@ final class ThumbnailGenerator
         $paragraphs = [];
         $elements = 0;
 
-        foreach ($dom->getElementsByTagNameNS($ns, 'p') as $pNode) {
+        foreach (Xml::elements($dom, 'p', $ns) as $pNode) {
             if (++$elements > self::PREVIEW_MAX_ELEMENTS || count($paragraphs) >= self::PREVIEW_MAX_PARAGRAPHS) {
                 break;
             }
@@ -1269,7 +1269,7 @@ final class ThumbnailGenerator
                     }
                 }
 
-                foreach ($run->getElementsByTagNameNS($ns, 't') as $t) {
+                foreach (Xml::elements($run, 't', $ns) as $t) {
                     $text .= $t->textContent;
                 }
             }
@@ -1330,7 +1330,9 @@ final class ThumbnailGenerator
         $worksheets = [];
         $elements = 0;
 
-        foreach (self::readXmlEntry($zip, 'xl/_rels/workbook.xml.rels')?->getElementsByTagNameNS('*', 'Relationship') ?? [] as $rel) {
+        $rels = self::readXmlEntry($zip, 'xl/_rels/workbook.xml.rels');
+
+        foreach ($rels === null ? [] : Xml::elements($rels, 'Relationship') as $rel) {
             if (++$elements > self::PREVIEW_MAX_ELEMENTS) {
                 break;
             }
@@ -1345,7 +1347,9 @@ final class ThumbnailGenerator
         }
 
         // A tab can also be a chart, which has no cells to show.
-        foreach (self::readXmlEntry($zip, 'xl/workbook.xml')?->getElementsByTagNameNS(self::OOXML_NS_SS, 'sheet') ?? [] as $tab) {
+        $workbook = self::readXmlEntry($zip, 'xl/workbook.xml');
+
+        foreach ($workbook === null ? [] : Xml::elements($workbook, 'sheet', self::OOXML_NS_SS) as $tab) {
             $target = $worksheets[$tab->getAttributeNS(self::OOXML_NS_REL, 'id')] ?? null;
 
             if ($target !== null) {
@@ -1408,7 +1412,7 @@ final class ThumbnailGenerator
 
             $last = max(array_keys($indexes));
 
-            foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_SS, 'si') as $index => $si) {
+            foreach (Xml::elements($dom, 'si', self::OOXML_NS_SS) as $index => $si) {
                 if ($index > $last) {
                     break;
                 }
@@ -1419,7 +1423,7 @@ final class ThumbnailGenerator
 
                 $text = '';
 
-                foreach ($si->getElementsByTagNameNS(self::OOXML_NS_SS, 't') as $t) {
+                foreach (Xml::elements($si, 't', self::OOXML_NS_SS) as $t) {
                     $text .= $t->textContent;
                 }
 
@@ -1446,10 +1450,10 @@ final class ThumbnailGenerator
         $rows = [];
         $maxCols = 0;
 
-        foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_SS, 'row') as $rowNode) {
+        foreach (Xml::elements($dom, 'row', self::OOXML_NS_SS) as $rowNode) {
             $row = [];
 
-            foreach ($rowNode->getElementsByTagNameNS(self::OOXML_NS_SS, 'c') as $cNode) {
+            foreach (Xml::elements($rowNode, 'c', self::OOXML_NS_SS) as $cNode) {
                 $type = $cNode->getAttribute('t');
                 $vNodes = $cNode->getElementsByTagNameNS(self::OOXML_NS_SS, 'v');
                 $value = '';
@@ -1495,14 +1499,14 @@ final class ThumbnailGenerator
         $isFirst = true;
         $elements = 0;
 
-        foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_DML, 'p') as $pNode) {
+        foreach (Xml::elements($dom, 'p', self::OOXML_NS_DML) as $pNode) {
             if (++$elements > self::PREVIEW_MAX_ELEMENTS || count($styled) >= self::PREVIEW_MAX_PARAGRAPHS) {
                 break;
             }
 
             $text = '';
 
-            foreach ($pNode->getElementsByTagNameNS(self::OOXML_NS_DML, 't') as $tNode) {
+            foreach (Xml::elements($pNode, 't', self::OOXML_NS_DML) as $tNode) {
                 if (++$elements > self::PREVIEW_MAX_ELEMENTS || strlen($text) >= self::PREVIEW_MAX_TEXT_BYTES) {
                     break;
                 }
@@ -1724,7 +1728,7 @@ final class ThumbnailGenerator
 
         $changed = false;
 
-        foreach ($rels->getElementsByTagNameNS('*', 'Relationship') as $rel) {
+        foreach (Xml::elements($rels, 'Relationship') as $rel) {
             if ($rel->getAttribute('TargetMode') === 'External'
                 && preg_match('~^(https?|mailto):~i', $rel->getAttribute('Target')) !== 1) {
                 $rel->setAttribute('Target', 'about:blank');

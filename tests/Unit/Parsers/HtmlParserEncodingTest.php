@@ -115,4 +115,25 @@ class HtmlParserEncodingTest extends TestCase
             $this->describe($this->elementsOf("<p>Caf\xE9 cr\xE8me</p>")),
         );
     }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function utf8Declarations(): iterable
+    {
+        yield 'none' => [''];
+        yield 'meta' => ['<meta charset="utf-8">'];
+        yield 'other spelling' => ['<meta charset="UTF8">'];
+        yield 'BOM' => ["\xEF\xBB\xBF"];
+    }
+
+    /** One byte out of place costs neither its letter nor those of the rest. */
+    #[DataProvider('utf8Declarations')]
+    public function test_bytes_that_are_not_utf8_do_not_change_the_others(string $declaration): void
+    {
+        $this->assertSame(
+            ['Café – crème €', '日本 “à”'],
+            $this->describe($this->parseHtml("{$declaration}<p>Caf\xE9 – crème \x80</p><p>日本 \x93\xE0\x94</p>")->getSections()[0]->getElements()),
+        );
+    }
 }

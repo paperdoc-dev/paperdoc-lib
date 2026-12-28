@@ -248,6 +248,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - HTML input: white space is collapsed as browsers do, nested styles add
   up, text is no longer duplicated, every image is kept, `<script>` and
   `<style>` are ignored, and the encoding is detected as browsers do.
+  Bytes that are not UTF-8 are read as Windows-1252 whatever the version
+  of libxml: recent ones dropped the accents.
 - HTML output: line breaks, indentation and the paragraphs of a cell are
   visible, headings in the table of contents have an id, an id is never
   given twice, and lengths do not depend on the locale.
@@ -276,6 +278,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 - PDF pages made of vector drawings are read three to five times faster,
   and a drawing used many times is interpreted once.
+- On PHP 8.2, packages with thousands of relationships and the previews of
+  large DOCX, XLSX and PPTX files no longer take quadratic time.
 - XLSX files with many different texts, sections of the same name, tables
   of contents and spelling dictionaries no longer take quadratic time.
 - PDF layout keeps less in memory, but takes about twice as long for

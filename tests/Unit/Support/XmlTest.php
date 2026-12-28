@@ -134,4 +134,39 @@ class XmlTest extends TestCase
         $this->assertNull(Xml::load("\xFE\xFF" . mb_convert_encoding($tag(300), 'UTF-16BE', 'UTF-8')));
         $this->assertNotNull(Xml::load('<r a="1">' . str_repeat(" b = 'c'", 1000) . '</r>'), 'text is not an attribute');
     }
+
+    public function test_elements_are_those_of_get_elements_by_tag_name(): void
+    {
+        $dom = Xml::load('<a xmlns="urn:1" xmlns:o="urn:2"><b i="1"><b i="2"/>text<o:b i="3"/></b><!-- b --><c><d><b i="4"/></d></c><b i="5"/></a>');
+        $this->assertNotNull($dom);
+        $root = $dom->documentElement;
+        $this->assertNotNull($root);
+        $first = $root->firstChild;
+        $this->assertNotNull($first);
+
+        $ids = static fn (iterable $elements): array => array_map(
+            static fn (\DOMElement $element): string => $element->getAttribute('i'),
+            iterator_to_array($elements),
+        );
+
+        $this->assertSame(['1', '2', '3', '4', '5'], $ids(Xml::elements($dom, 'b')));
+        $this->assertSame($ids($dom->getElementsByTagNameNS('*', 'b')), $ids(Xml::elements($dom, 'b')));
+        $this->assertSame(['1', '2', '4', '5'], $ids(Xml::elements($root, 'b', 'urn:1')));
+        $this->assertSame(['3'], $ids(Xml::elements($root, 'b', 'urn:2')));
+        $this->assertSame(['2', '3'], $ids(Xml::elements($first, 'b')), 'Neither the node itself nor what follows it.');
+        $this->assertCount(1, iterator_to_array(Xml::elements($dom, 'a')));
+        $this->assertSame([], $ids(Xml::elements($dom, 'x')));
+        $this->assertSame([], $ids(Xml::elements(new \DOMDocument(), 'b')));
+    }
+
+    /** Before PHP 8.3, the time taken by a loop over a DOMNodeList grows with the square of its length. */
+    public function test_a_great_many_elements_are_gone_through_quickly(): void
+    {
+        $dom = Xml::load('<r>' . str_repeat('<c/>', 200_000) . '</r>');
+        $this->assertNotNull($dom);
+        $start = microtime(true);
+
+        $this->assertSame(200_000, iterator_count(Xml::elements($dom, 'c')));
+        $this->assertLessThan(5.0, microtime(true) - $start);
+    }
 }

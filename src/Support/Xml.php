@@ -113,6 +113,38 @@ final class Xml
     }
 
     /**
+     * The elements of a name inside a node, in document order.
+     *
+     * To be used instead of a loop over getElementsByTagName(): before PHP
+     * 8.3 each step of such a loop starts again from the first element, and
+     * a part with 50,000 of them takes minutes.
+     *
+     * @param  string  $namespace  '*' for any
+     * @return \Generator<int, \DOMElement>
+     */
+    public static function elements(\DOMNode $root, string $name, string $namespace = '*'): \Generator
+    {
+        $node = $root->firstChild;
+
+        while ($node !== null) {
+            if ($node instanceof \DOMElement
+                && $node->localName === $name
+                && ($namespace === '*' || $node->namespaceURI === $namespace)) {
+                yield $node;
+            }
+
+            $next = $node->firstChild;
+
+            while ($next === null && $node !== null && ! $node->isSameNode($root)) {
+                $next = $node->nextSibling;
+                $node = $node->parentNode;
+            }
+
+            $node = $next;
+        }
+    }
+
+    /**
      * Whether a tag has more attributes than any real one: libxml compares
      * each of them with all the others, and a tag of one megabyte, which is
      * nothing in an archive, keeps it busy for half a minute.

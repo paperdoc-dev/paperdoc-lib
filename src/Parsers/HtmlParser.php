@@ -261,13 +261,34 @@ class HtmlParser extends AbstractParser implements ParserInterface
 
             if (isset(self::CHARSETS[$charset])) {
                 $html = mb_convert_encoding($html, 'UTF-8', self::CHARSETS[$charset]);
-            } elseif (! mb_check_encoding($html, 'UTF-8')) {
+            } elseif (! in_array($charset, ['utf-8', 'utf8'], true) && ! mb_check_encoding($html, 'UTF-8')) {
                 // A charset mbstring does not know; libxml may (windows-1250…).
                 $encoding = $charset;
             }
         }
 
+        if ($encoding === 'utf-8' && ! mb_check_encoding($html, 'UTF-8')) {
+            $html = self::decodeStrayBytes($html);
+        }
+
         return "<meta charset=\"{$encoding}\"></head>{$html}";
+    }
+
+    /**
+     * Reads as Windows-1252 the bytes that are not UTF-8, and leaves the
+     * others alone. Not left to libxml either: 2.9 reads them, and all that
+     * follows, as ISO-8859-1, and 2.15 replaces them ("Caf\u{FFFD}").
+     */
+    private static function decodeStrayBytes(string $html): string
+    {
+        $character = '(?:[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]'
+            . '|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})';
+
+        return preg_replace_callback(
+            "/{$character}(*SKIP)(*FAIL)|(?:(?!{$character})[\x80-\xFF])++/",
+            static fn (array $match): string => mb_convert_encoding($match[0], 'UTF-8', 'Windows-1252'),
+            $html,
+        ) ?? mb_convert_encoding($html, 'UTF-8', 'Windows-1252');
     }
 
     /**
