@@ -18,13 +18,38 @@ class ProcessPool
 
     private int $timeout;
 
+    private bool $singleThreaded;
+
     /** @var list<array{command: string, key: string}> */
     private array $queue = [];
 
-    public function __construct(int $maxWorkers = 4, int $timeout = 60)
+    /** @var array<string, int|null> */
+    private array $exitCodes = [];
+
+    /**
+     * @param int  $maxWorkers     Max concurrent processes
+     * @param int  $timeout        Timeout per process in seconds (0 = no limit)
+     * @param bool $singleThreaded Restrict each worker to one OpenMP thread, so that
+     *                             $maxWorkers workers do not compete for the same cores
+     */
+    public function __construct(int $maxWorkers = 4, int $timeout = 60, bool $singleThreaded = true)
     {
         $this->maxWorkers = max(1, $maxWorkers);
         $this->timeout = $timeout;
+        $this->singleThreaded = $singleThreaded;
+    }
+
+    /**
+     * Whether this host lets PHP start and supervise processes.
+     *
+     * A function listed in disable_functions is undefined: calling it is a fatal error.
+     */
+    public static function isSupported(): bool
+    {
+        return function_exists('proc_open')
+            && function_exists('proc_get_status')
+            && function_exists('proc_terminate')
+            && function_exists('proc_close');
     }
 
     /**
@@ -41,12 +66,17 @@ class ProcessPool
     /**
      * Execute all queued commands with bounded concurrency.
      *
+     * A command that fails, times out or cannot be started yields '' —
+     * getExitCodes() tells these cases apart.
+     *
      * @return array<string, string> key => stdout output
      *
      * @throws \RuntimeException on process failure
      */
     public function run(): array
     {
+        $this->exitCodes = [];
+
         if ($this->queue === []) {
             return [];
         }
@@ -69,6 +99,7 @@ class ProcessPool
 
                 if ($proc === null) {
                     $results[$job['key']] = '';
+                    $this->exitCodes[$job['key']] = null;
 
                     continue;
                 }
@@ -118,19 +149,14 @@ class ProcessPool
             foreach ($active as $id => $worker) {
                 $status = proc_get_status($worker['proc']);
                 $elapsed = microtime(true) - $worker['started'];
-                $timedOut = $elapsed > $this->timeout;
+                $timedOut = $this->timeout > 0 && $elapsed > $this->timeout;
 
                 if ($status['running'] && ! $timedOut) {
                     continue;
                 }
 
                 if ($timedOut && $status['running']) {
-                    proc_terminate($worker['proc'], 15);
-                    usleep(10_000);
-                    $recheck = proc_get_status($worker['proc']);
-                    if ($recheck['running']) {
-                        proc_terminate($worker['proc'], 9);
-                    }
+                    $this->terminate($worker['proc'], $status['pid']);
                 } else {
                     // Process finished normally: drain remaining output
                     $stdout = $worker['pipes'][1];
@@ -142,12 +168,12 @@ class ProcessPool
                 }
 
                 fclose($worker['pipes'][1]);
-                fclose($worker['pipes'][2]);
                 proc_close($worker['proc']);
 
                 $results[$worker['key']] = $timedOut
                     ? ''
                     : $this->filterOutput($outputs[$id] ?? '');
+                $this->exitCodes[$worker['key']] = $timedOut ? null : $status['exitcode'];
                 unset($active[$id], $outputs[$id]);
             }
         }
@@ -161,25 +187,44 @@ class ProcessPool
     }
 
     /**
+     * Exit code of every job of the last run(); null = timed out or could not be started.
+     *
+     * @return array<string, int|null>
+     */
+    public function getExitCodes(): array
+    {
+        return $this->exitCodes;
+    }
+
+    /**
      * @return array{process: resource, pipes: array<int, resource>}|null
      */
     private function startProcess(string $command): ?array
     {
+        if (! self::isSupported()) {
+            return null;
+        }
+
         $descriptors = [
             0 => ['pipe', 'r'],
             1 => ['pipe', 'w'],
-            2 => ['pipe', 'w'],
+            // Nobody reads stderr: a pipe would block the worker once its buffer is full.
+            // Not ['file', '/dev/null']: open_basedir would forbid it.
+            2 => ['null'],
         ];
 
-        /** @var array<string, mixed> $env */
-        $env = [];
+        // The array given to proc_open() replaces the environment, and $_ENV is empty under the
+        // variables_order of the stock php.ini: without getenv() workers lose PATH, HOME, TESSDATA_PREFIX…
+        $env = getenv();
         foreach ($_ENV as $key => $value) {
-            if (is_string($key)) {
-                $env[$key] = $value;
+            if (is_string($key) && is_scalar($value)) {
+                $env[$key] = (string) $value;
             }
         }
-        $env['OMP_THREAD_LIMIT'] = '1';
-        $env['OMP_NUM_THREADS'] = '1';
+        if ($this->singleThreaded) {
+            $env['OMP_THREAD_LIMIT'] = '1';
+            $env['OMP_NUM_THREADS'] = '1';
+        }
 
         $process = proc_open($command, $descriptors, $pipes, null, $env);
 
@@ -191,9 +236,107 @@ class ProcessPool
         unset($pipes[0]);
 
         stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
 
         return ['process' => $process, 'pipes' => $pipes];
+    }
+
+    /**
+     * Stop a worker together with everything it started.
+     *
+     * proc_open() runs a command string through `sh -c`, and proc_terminate() only signals that
+     * shell: the program itself would keep running, reparented to init.
+     *
+     * @param resource $process
+     */
+    private function terminate($process, int $pid): void
+    {
+        // Listed first: once the shell is dead nothing links its children to it.
+        $descendants = self::descendantsOf($pid);
+
+        proc_terminate($process, 15);
+        self::signal($descendants, 15);
+        usleep(10_000);
+
+        $descendants = array_values(array_unique([
+            ...$descendants,
+            ...self::descendantsOf($pid, ...$descendants),
+        ]));
+
+        if (proc_get_status($process)['running']) {
+            proc_terminate($process, 9);
+        }
+        self::signal($descendants, 9);
+    }
+
+    /**
+     * Process ids of all the descendants of the given processes.
+     *
+     * @return list<int>
+     */
+    private static function descendantsOf(int ...$pids): array
+    {
+        $children = [];
+        foreach (self::parentIds() as $pid => $parent) {
+            $children[$parent][] = $pid;
+        }
+
+        $found = [];
+        while ($pids !== []) {
+            foreach ($children[array_pop($pids)] ?? [] as $child) {
+                if (! in_array($child, $found, true)) {
+                    $found[] = $child;
+                    $pids[] = $child;
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @return array<int, int> process id => parent process id
+     */
+    private static function parentIds(): array
+    {
+        $parents = [];
+
+        // /proc/<pid>/task/<pid>/children would be direct but depends on a kernel build option.
+        foreach (@glob('/proc/[0-9]*/stat') ?: [] as $file) {
+            // "pid (command) state ppid …" — the command may itself hold spaces and parentheses.
+            $stat = Cast::asString(@file_get_contents($file));
+            if (preg_match('/^(\d+) .*\) \S (\d+) /s', $stat, $m) === 1) {
+                $parents[(int) $m[1]] = (int) $m[2];
+            }
+        }
+
+        if ($parents === [] && PHP_OS_FAMILY !== 'Windows' && function_exists('exec')) {
+            exec('ps -A -o pid= -o ppid= 2>/dev/null', $lines);
+            foreach ($lines as $line) {
+                if (preg_match('/^\s*(\d+)\s+(\d+)/', $line, $m) === 1) {
+                    $parents[(int) $m[1]] = (int) $m[2];
+                }
+            }
+        }
+
+        return $parents;
+    }
+
+    /**
+     * @param list<int> $pids
+     */
+    private static function signal(array $pids, int $signal): void
+    {
+        if ($pids === []) {
+            return;
+        }
+
+        if (function_exists('posix_kill')) {
+            foreach ($pids as $pid) {
+                posix_kill($pid, $signal);
+            }
+        } elseif (function_exists('exec')) {
+            exec(sprintf('kill -%d %s 2>/dev/null', $signal, implode(' ', $pids)));
+        }
     }
 
     private function filterOutput(string $output): string
@@ -213,12 +356,17 @@ class ProcessPool
      */
     public static function detectCpuCores(): int
     {
-        if (PHP_OS_FAMILY === 'Linux' && is_readable('/proc/cpuinfo')) {
-            $content = Cast::asString(file_get_contents('/proc/cpuinfo'));
+        if (PHP_OS_FAMILY === 'Linux') {
+            // Unreadable, with a warning, under open_basedir
+            $content = Cast::asString(@file_get_contents('/proc/cpuinfo'));
             $count = substr_count($content, 'processor');
             if ($count > 0) {
                 return $count;
             }
+        }
+
+        if (! function_exists('exec')) {
+            return 4;
         }
 
         $output = [];

@@ -156,9 +156,10 @@ class StructureDetector implements PostProcessorInterface
             return 0;
         }
 
-        // ALL CAPS + short → likely a title
-        $upper = mb_strtoupper($letters);
-        if ($upper === $letters) {
+        // ALL CAPS + short → likely a title. Capitals are counted: in a script without letter
+        // case (Arabic, Han, Thai…) every line equals its own upper-case form.
+        $capitals = (int) preg_match_all('/\p{Lu}/u', $letters);
+        if ($capitals >= 4 && $capitals > $letterCount / 2 && preg_match('/\p{Ll}/u', $letters) !== 1) {
             // Must have at least 2 words to be a heading
             $wordCount = count(preg_split('/\s+/', trim($line)) ?: []);
             if ($wordCount < 2) {

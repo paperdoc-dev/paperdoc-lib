@@ -91,7 +91,7 @@ class LlmAugmenterStructuredTest extends TestCase
 
     public function test_structure_document_sends_image_block(): void
     {
-        $image = tempnam(sys_get_temp_dir(), 'pd_img_') . '.png';
+        $image = sys_get_temp_dir() . '/' . uniqid('pd_img_', true) . '.png';
         file_put_contents($image, 'fake-png-bytes');
 
         $provider = new FakeProvider([

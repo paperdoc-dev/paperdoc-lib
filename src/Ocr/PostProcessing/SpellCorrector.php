@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Paperdoc\Ocr\PostProcessing;
 
+use Paperdoc\Exceptions\PaperdocException;
 use Paperdoc\Support\Cast;
 
 /**
@@ -19,6 +20,9 @@ class SpellCorrector implements PostProcessorInterface
 {
     /** @var array<string, int> word → frequency (lower = rarer) */
     private array $dictionary = [];
+
+    /** Built on demand; reset before any change to the dictionary. */
+    private ?VocabularyIndex $index = null;
 
     private int $maxDistance;
 
@@ -70,9 +74,10 @@ class SpellCorrector implements PostProcessorInterface
     public function loadFile(string $path): void
     {
         if (! file_exists($path) || ! is_readable($path)) {
-            throw new \RuntimeException("Dictionary file not readable: {$path}");
+            throw new PaperdocException("Dictionary file not readable: {$path}");
         }
 
+        $this->index = null;
         $handle = fopen($path, 'r');
         if ($handle === false) {
             return;
@@ -99,6 +104,7 @@ class SpellCorrector implements PostProcessorInterface
      */
     public function trainFromText(string $text): void
     {
+        $this->index = null;
         $words = preg_split('/[^\\p{L}]+/u', mb_strtolower($text)) ?: [];
 
         foreach ($words as $word) {
@@ -114,6 +120,7 @@ class SpellCorrector implements PostProcessorInterface
      */
     public function saveDictionary(string $path): void
     {
+        $this->index = null;
         arsort($this->dictionary);
         $lines = [];
         foreach ($this->dictionary as $word => $freq) {
@@ -124,6 +131,7 @@ class SpellCorrector implements PostProcessorInterface
 
     public function addWord(string $word, int $frequency = 1): void
     {
+        $this->index = null;
         $this->dictionary[mb_strtolower($word)] = $frequency;
     }
 
@@ -133,6 +141,12 @@ class SpellCorrector implements PostProcessorInterface
         foreach ($words as $w) {
             $this->ignore[mb_strtolower($w)] = true;
         }
+    }
+
+    /** @return array<string, true> Keys = lowercase words */
+    public function getIgnoredWords(): array
+    {
+        return $this->ignore;
     }
 
     public function getDictionarySize(): int
@@ -151,6 +165,7 @@ class SpellCorrector implements PostProcessorInterface
      */
     public function filterByFrequency(int $minFreq = 2, int $minLength = 2): void
     {
+        $this->index = null;
         $this->dictionary = array_filter(
             $this->dictionary,
             fn (int $freq, string $word) => $freq >= $minFreq && mb_strlen($word) >= $minLength,
@@ -217,7 +232,8 @@ class SpellCorrector implements PostProcessorInterface
 
             $suggestion = $this->findClosest($lower);
 
-            if ($suggestion === null) {
+            // Letters split by an apostrophe or a hyphen are not a word of the text.
+            if ($suggestion === null || ! str_contains($tokens[$i], $word)) {
                 continue;
             }
 
@@ -268,20 +284,18 @@ class SpellCorrector implements PostProcessorInterface
      */
     public function findClosest(string $word): ?string
     {
+        if (isset($this->dictionary[$word])) {
+            return $this->dictionary[$word] < $this->minFrequency ? null : $word;
+        }
+
+        $this->index ??= new VocabularyIndex($this->dictionary);
+
         $bestWord = null;
-        $bestDist = $this->maxDistance + 1;
+        $bestDist = PHP_INT_MAX;
         $bestFreq = -1;
-        $wordLen = mb_strlen($word);
 
-        foreach ($this->dictionary as $candidate => $freq) {
-            $candidate = (string) $candidate;
-            $candLen = mb_strlen($candidate);
-
-            if (abs($candLen - $wordLen) > $this->maxDistance) {
-                continue;
-            }
-
-            $dist = levenshtein($word, $candidate);
+        foreach ($this->index->neighbours($word, $this->maxDistance) as [$candidate, $dist]) {
+            $freq = $this->dictionary[$candidate];
 
             if ($dist < $bestDist || ($dist === $bestDist && $freq > $bestFreq)) {
                 $bestDist = $dist;
@@ -290,15 +304,7 @@ class SpellCorrector implements PostProcessorInterface
             }
         }
 
-        if ($bestDist > $this->maxDistance) {
-            return null;
-        }
-
-        if ($bestFreq < $this->minFrequency) {
-            return null;
-        }
-
-        return $bestWord;
+        return $bestFreq < $this->minFrequency ? null : $bestWord;
     }
 
     /**

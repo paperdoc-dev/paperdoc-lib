@@ -14,6 +14,7 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
 
     public function __construct(
         protected readonly string $model,
+        #[\SensitiveParameter]
         protected readonly string $apiKey = '',
         protected readonly string $baseUrl = '',
     ) {}
@@ -26,7 +27,7 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
      * @param array<string, mixed>  $options
      * @return array<string, mixed>
      */
-    protected function postJson(string $url, array $headers, array $payload, array $options = []): array
+    protected function postJson(string $url, #[\SensitiveParameter] array $headers, array $payload, array $options = []): array
     {
         $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($body === false) {
@@ -41,7 +42,7 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
             : $this->sendWithStream($url, $headers, $body, $timeout);
 
         if ($status < 200 || $status >= 300) {
-            throw LlmException::forHttp($this->name(), $status, $raw);
+            throw LlmException::forHttp($this->name(), $status, $this->withoutApiKey($raw));
         }
 
         $decoded = json_decode($raw, true);
@@ -53,10 +54,25 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
     }
 
     /**
+     * Exception messages end up in logs, and some gateways echo the request in their errors.
+     */
+    private function withoutApiKey(string $text): string
+    {
+        if ($this->apiKey === '') {
+            return $text;
+        }
+
+        // Inside a JSON body the key may be escaped ("/" as "\/").
+        $escaped = trim((string) json_encode($this->apiKey), '"');
+
+        return str_replace([$this->apiKey, $escaped], '[api key]', $text);
+    }
+
+    /**
      * @param array<string, string> $headers
      * @return array{0: int, 1: string}
      */
-    private function sendWithCurl(string $url, array $headers, string $body, int $timeout): array
+    private function sendWithCurl(string $url, #[\SensitiveParameter] array $headers, string $body, int $timeout): array
     {
         $headerLines = [];
         foreach ($headers as $name => $value) {
@@ -75,22 +91,17 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
 
         $raw = curl_exec($ch);
         if ($raw === false) {
-            $error = curl_error($ch);
-            curl_close($ch);
-            throw LlmException::forTransport($this->name(), $error);
+            throw LlmException::forTransport($this->name(), $this->withoutApiKey(curl_error($ch)));
         }
 
-        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
-
-        return [$status, (string) $raw];
+        return [(int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE), (string) $raw];
     }
 
     /**
      * @param array<string, string> $headers
      * @return array{0: int, 1: string}
      */
-    private function sendWithStream(string $url, array $headers, string $body, int $timeout): array
+    private function sendWithStream(string $url, #[\SensitiveParameter] array $headers, string $body, int $timeout): array
     {
         $headerLines = '';
         foreach ($headers as $name => $value) {
@@ -107,13 +118,13 @@ abstract class AbstractHttpProvider implements LlmProviderInterface
 
         $stream = @fopen($url, 'r', false, $context);
         if ($stream === false) {
-            throw LlmException::forTransport($this->name(), error_get_last()['message'] ?? 'unreachable');
+            throw LlmException::forTransport($this->name(), $this->withoutApiKey(error_get_last()['message'] ?? 'unreachable'));
         }
 
         try {
             $raw = stream_get_contents($stream);
             if ($raw === false) {
-                throw LlmException::forTransport($this->name(), error_get_last()['message'] ?? 'unreachable');
+                throw LlmException::forTransport($this->name(), $this->withoutApiKey(error_get_last()['message'] ?? 'unreachable'));
             }
 
             $meta = stream_get_meta_data($stream);

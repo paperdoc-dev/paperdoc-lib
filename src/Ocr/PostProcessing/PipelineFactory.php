@@ -31,6 +31,10 @@ class PipelineFactory
 
         $pipeline = new PostProcessingPipeline;
 
+        $corrector = self::spellCorrector($config['spell_correction'] ?? false);
+        // No layer may replace a word that the user declared right.
+        $knownWords = $corrector === null ? null : $corrector->getDictionary() + $corrector->getIgnoredWords();
+
         // Layer 1: OCR confusion correction
         $charConfig = $config['char_substitution'] ?? true;
         if (! self::isDisabled($charConfig)) {
@@ -39,30 +43,13 @@ class PipelineFactory
                 wordSubstitutions: self::stringMap($charMap['word'] ?? null),
                 digitSubstitutions: self::stringMap($charMap['digit'] ?? null),
                 globalPatterns: self::stringKeyedMap($charMap['global'] ?? null),
+                isKnownWord: $knownWords === null ? null : fn (string $word): bool => isset($knownWords[$word]),
             ));
         }
 
         // Layer 2: Spell correction (requires dictionary)
-        $spellConfig = $config['spell_correction'] ?? false;
-        $corrector = null;
-        if (! self::isDisabled($spellConfig)) {
-            $spellMap = Cast::asMap($spellConfig);
-            $dict = Cast::asString($spellMap['dictionary'] ?? null);
-
-            if ($dict !== '' && file_exists($dict)) {
-                $maxDist = Cast::asInt($spellMap['max_distance'] ?? 1, 1);
-                $minLen = Cast::asInt($spellMap['min_word_length'] ?? 5, 5);
-                $minFreq = Cast::asInt($spellMap['min_frequency'] ?? 100, 100);
-
-                $corrector = new SpellCorrector($dict, $maxDist, $minLen, $minFreq);
-
-                $ignore = $spellMap['ignore'] ?? null;
-                if (is_array($ignore) && $ignore !== []) {
-                    $corrector->addIgnoreList(self::stringList($ignore));
-                }
-
-                $pipeline->addLayer($corrector);
-            }
+        if ($corrector !== null) {
+            $pipeline->addLayer($corrector);
         }
 
         // Layer 3: N-gram scorer (requires trained model)
@@ -76,8 +63,8 @@ class PipelineFactory
                 $scorer->setMinScoreRatio(Cast::asFloat($ngramMap['min_score_ratio'] ?? 5.0, 5.0));
                 $scorer->setMaxEditDistance(Cast::asInt($ngramMap['max_edit_distance'] ?? 1, 1));
 
-                if ($corrector !== null) {
-                    $scorer->setProtectedWords($corrector->getDictionary());
+                if ($knownWords !== null) {
+                    $scorer->setProtectedWords($knownWords);
                 }
 
                 $pipeline->addLayer($scorer);
@@ -104,6 +91,33 @@ class PipelineFactory
         return $pipeline->getLayers() === [] ? null : $pipeline;
     }
 
+    private static function spellCorrector(mixed $spellConfig): ?SpellCorrector
+    {
+        if (self::isDisabled($spellConfig)) {
+            return null;
+        }
+
+        $spellMap = Cast::asMap($spellConfig);
+        $dict = Cast::asString($spellMap['dictionary'] ?? null);
+
+        if ($dict === '' || ! file_exists($dict)) {
+            return null;
+        }
+
+        $maxDist = Cast::asInt($spellMap['max_distance'] ?? 1, 1);
+        $minLen = Cast::asInt($spellMap['min_word_length'] ?? 5, 5);
+        $minFreq = Cast::asInt($spellMap['min_frequency'] ?? 100, 100);
+
+        $corrector = new SpellCorrector($dict, $maxDist, $minLen, $minFreq);
+
+        $ignore = $spellMap['ignore'] ?? null;
+        if (is_array($ignore) && $ignore !== []) {
+            $corrector->addIgnoreList(self::stringList($ignore));
+        }
+
+        return $corrector;
+    }
+
     /**
      * Check if a config section is disabled.
      *
@@ -127,8 +141,9 @@ class PipelineFactory
      */
     private static function stringMap(mixed $value): array
     {
+        // Not Cast::asMap(): PHP turns the keys '0', '1', '5'… of the table into integers.
         $map = [];
-        foreach (Cast::asMap($value) as $key => $item) {
+        foreach (is_array($value) ? $value : [] as $key => $item) {
             $map[$key] = Cast::asString($item);
         }
 
