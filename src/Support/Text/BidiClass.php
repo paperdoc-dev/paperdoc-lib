@@ -50,6 +50,10 @@ final class BidiClass
     private static function classify(int $codepoint): string
     {
         return match (true) {
+            // Marques directionnelles implicites (LRM, RLM) : des caractères
+            // de format, mais forts — c'est toute leur raison d'être.
+            $codepoint === 0x200E                          => self::L,
+            $codepoint === 0x200F                          => self::R,
             self::inAny($codepoint, self::separators())    => self::separatorClass($codepoint),
             self::inAny($codepoint, self::boundaryNeutral()) => self::BN,
             self::inAny($codepoint, self::arabicNumber())  => self::AN,

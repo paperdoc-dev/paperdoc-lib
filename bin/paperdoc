@@ -3,9 +3,20 @@
 
 declare(strict_types=1);
 
-$autoload = __DIR__ . '/../vendor/autoload.php';
+$autoload = null;
 
-if (! file_exists($autoload)) {
+foreach ([
+    $GLOBALS['_composer_autoload_path'] ?? null, // set by vendor/bin/paperdoc, the proxy Composer generates
+    __DIR__ . '/../vendor/autoload.php',         // clone of the library
+    __DIR__ . '/../../../autoload.php',          // vendor/paperdoc-dev/paperdoc-lib/bin of a project
+] as $candidate) {
+    if (is_string($candidate) && is_file($candidate)) {
+        $autoload = $candidate;
+        break;
+    }
+}
+
+if ($autoload === null) {
     fwrite(STDERR, "Autoloader not found. Run composer install first.\n");
     exit(1);
 }

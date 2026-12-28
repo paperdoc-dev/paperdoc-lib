@@ -19,36 +19,23 @@ class DocRenderer extends AbstractRenderer
 {
     private const FIB_CSW          = 14;  // FibRgW97 uint16 count
     private const FIB_CSLW         = 22;  // FibRgLw97 uint32 count
-    private const FIB_CBRGFCLCB    = 67;  // minimum to include CLX at index 66
+    private const FIB_CBRGFCLCB    = 93;  // FibRgFcLcb97 fc/lcb pair count, imposed by nFib 0x00C1
+    private const FIB_CB_MAC_IDX   = 0;   // cbMac position in FibRgLw97
     private const FIB_CCP_TEXT_IDX = 3;   // ccpText position in FibRgLw97
-    private const FIB_CLX_IDX      = 66;  // fcClx/lcbClx position in FibRgFcLcb
+    private const FIB_CLX_IDX      = 33;  // fcClx/lcbClx pair index in FibRgFcLcb97 (its uint32 66 and 67)
 
     public function getFormat(): string { return 'doc'; }
 
     public function render(DocumentInterface $document): string
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'paperdoc_doc_');
-
-        try {
-            $this->buildDoc($document, $tmp);
-
-            return file_get_contents($tmp) ?: '';
-        } finally {
-            @unlink($tmp);
-        }
-    }
-
-    public function save(DocumentInterface $document, string $filename): void
-    {
-        $this->ensureDirectoryWritable($filename);
-        $this->buildDoc($document, $filename);
+        return $this->buildDoc($document);
     }
 
     /* =============================================================
      | Builder
      |============================================================= */
 
-    private function buildDoc(DocumentInterface $document, string $filename): void
+    private function buildDoc(DocumentInterface $document): string
     {
         $text = $this->collectText($document);
 
@@ -61,14 +48,14 @@ class DocRenderer extends AbstractRenderer
         $fibSize = $this->calculateFibSize();
         $textStart = $fibSize;
 
-        $wordDocStream = $this->buildFib($ccpText, $fibSize) . $textBytes;
+        $wordDocStream = $this->buildFib($ccpText, $fibSize, strlen($textBytes)) . $textBytes;
         $tableStream   = $this->buildClx($ccpText, $textStart);
 
         $writer = new Ole2Writer();
         $writer->addStream('WordDocument', $wordDocStream);
         $writer->addStream('0Table', $tableStream);
 
-        file_put_contents($filename, $writer->build());
+        return $writer->build();
     }
 
     /* =============================================================
@@ -80,14 +67,14 @@ class DocRenderer extends AbstractRenderer
         $parts = [];
 
         foreach ($document->getSections() as $section) {
-            foreach ($section->getElements() as $element) {
+            foreach ($this->flattenBlocks($section->getElements()) as $element) {
                 if ($element instanceof Paragraph) {
-                    $parts[] = $element->getPlainText();
+                    $parts[] = $this->wordText($element->getPlainText());
                 } elseif ($element instanceof Table) {
                     foreach ($element->getRows() as $row) {
                         $cells = [];
                         foreach ($row->getCells() as $cell) {
-                            $cells[] = $cell->getPlainText();
+                            $cells[] = $this->wordText($this->textOfCell($cell));
                         }
                         $parts[] = implode("\t", $cells);
                     }
@@ -97,11 +84,22 @@ class DocRenderer extends AbstractRenderer
 
         $text = implode("\r", $parts);
 
-        if ($text !== '' && $text[-1] !== "\r") {
-            $text .= "\r";
-        }
+        // Le document principal se termine toujours par une marque de
+        // paragraphe, même vide ([MS-DOC] 2.3.1).
+        return $text . "\r";
+    }
 
-        return $text;
+    /**
+     * Dans le flux de texte, les caractères de contrôle sont de la
+     * structure (fin de cellule, champ, image…) : un saut de ligne s'y
+     * écrit 0x0B, et ceux que le texte contiendrait par accident n'y ont
+     * pas leur place.
+     */
+    private function wordText(string $text): string
+    {
+        $text = str_replace(["\r\n", "\r", "\n"], "\x0B", $text);
+
+        return preg_replace('/[\x00-\x08\x0C\x0E-\x1F]/', '', $text) ?? '';
     }
 
     /* =============================================================
@@ -113,10 +111,11 @@ class DocRenderer extends AbstractRenderer
         return 32                              // FibBase
              + 2 + self::FIB_CSW * 2           // csw + FibRgW97
              + 2 + self::FIB_CSLW * 4          // cslw + FibRgLw97
-             + 2 + self::FIB_CBRGFCLCB * 8;    // cbRgFcLcb + pairs
+             + 2 + self::FIB_CBRGFCLCB * 8     // cbRgFcLcb + pairs
+             + 2;                              // cswNew
     }
 
-    private function buildFib(int $ccpText, int $fibSize): string
+    private function buildFib(int $ccpText, int $fibSize, int $textSize): string
     {
         $fib = '';
 
@@ -132,7 +131,9 @@ class DocRenderer extends AbstractRenderer
         $fib .= pack('V', 0x00000000); // lKey
         $fib .= pack('C', 0);          // envr
         $fib .= pack('C', 0);          // flags2
-        $fib .= str_repeat("\x00", 12); // reserved (to fill 32 bytes)
+        $fib .= str_repeat("\x00", 4);  // reserved
+        $fib .= pack('V', $fibSize);   // fcMin — first byte of the text
+        $fib .= pack('V', $fibSize + $textSize); // fcMac — first byte after it
 
         // csw + FibRgW97 (14 uint16, all zeroed for minimal file)
         $fib .= pack('v', self::FIB_CSW);
@@ -141,6 +142,7 @@ class DocRenderer extends AbstractRenderer
         // cslw + FibRgLw97
         $fib .= pack('v', self::FIB_CSLW);
         $rgLw = str_repeat("\x00", self::FIB_CSLW * 4);
+        $rgLw = substr_replace($rgLw, pack('V', $fibSize + $textSize), self::FIB_CB_MAC_IDX * 4, 4);
         // Set ccpText at index 3
         $rgLw = substr_replace($rgLw, pack('V', $ccpText), self::FIB_CCP_TEXT_IDX * 4, 4);
         $fib .= $rgLw;
@@ -148,12 +150,14 @@ class DocRenderer extends AbstractRenderer
         // cbRgFcLcb + FibRgFcLcb97
         $fib .= pack('v', self::FIB_CBRGFCLCB);
         $rgFcLcb = str_repeat("\x00", self::FIB_CBRGFCLCB * 8);
-        // Set fcClx and lcbClx at index 66
+        // Set fcClx and lcbClx (bytes 0x1A2 and 0x1A6 of the FIB)
         $clxSize = 21; // 1 + 4 + 8 + 8
-        $offset66 = self::FIB_CLX_IDX * 8;
-        $rgFcLcb = substr_replace($rgFcLcb, pack('V', 0), $offset66, 4);         // fcClx = 0 (start of table stream)
-        $rgFcLcb = substr_replace($rgFcLcb, pack('V', $clxSize), $offset66 + 4, 4); // lcbClx
+        $clxOffset = self::FIB_CLX_IDX * 8;
+        $rgFcLcb = substr_replace($rgFcLcb, pack('V', 0), $clxOffset, 4);         // fcClx = 0 (start of table stream)
+        $rgFcLcb = substr_replace($rgFcLcb, pack('V', $clxSize), $clxOffset + 4, 4); // lcbClx
         $fib .= $rgFcLcb;
+
+        $fib .= pack('v', 0);          // cswNew — no FibRgCswNew before Word 2000
 
         return $fib;
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Paperdoc\Ocr\PostProcessing;
 
+use Paperdoc\Exceptions\PaperdocException;
 use Paperdoc\Support\Cast;
 
 /**
@@ -44,6 +45,9 @@ class NgramScorer implements PostProcessorInterface
 
     /** @var array<string, mixed> Words that must never be replaced (e.g. from spell dictionary) */
     private array $protectedWords = [];
+
+    /** Built on demand; reset by train(). */
+    private ?VocabularyIndex $index = null;
 
     public function __construct(
         float $minScoreRatio = 3.0,
@@ -103,6 +107,7 @@ class NgramScorer implements PostProcessorInterface
 
     public function train(string $text): void
     {
+        $this->index = null;
         $words = $this->tokenize($text);
 
         foreach ($words as $w) {
@@ -132,7 +137,7 @@ class NgramScorer implements PostProcessorInterface
     public static function loadModel(string $path): self
     {
         if (! file_exists($path)) {
-            throw new \RuntimeException("N-gram model not found: {$path}");
+            throw new PaperdocException("N-gram model not found: {$path}");
         }
 
         $data = Cast::asMap(json_decode(Cast::asString(file_get_contents($path)), true));
@@ -210,54 +215,56 @@ class NgramScorer implements PostProcessorInterface
      */
     private function processLine(string $line, array &$context): string
     {
-        $tokens = preg_split('/(\s+)/u', $line, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [];
-        $wordTokens = [];
-        $positions = [];
+        // Words as tokenize() sees them, so that lookups agree with the trained model;
+        // whatever surrounds them stays in place.
+        preg_match_all('/\p{L}(?:[\p{L}\']*\p{L})?/u', $line, $matches, PREG_OFFSET_CAPTURE);
+        $words = array_column($matches[0], 0);
 
-        // Identify word tokens
-        foreach ($tokens as $i => $tok) {
-            if (preg_match('/\\p{L}/u', $tok) === 1) {
-                $wordTokens[] = Cast::asString(preg_replace('/[^\\p{L}]/u', '', $tok));
-                $positions[] = $i;
-            }
-        }
-
-        if (count($wordTokens) < 2) {
+        if (count($words) < 2) {
             return $line;
         }
 
+        $result = '';
+        $end = 0;
+
         // Try to improve unknown words using bigram context
-        for ($j = 0, $len = count($wordTokens); $j < $len; $j++) {
-            $word = $wordTokens[$j];
-            $lower = mb_strtolower($word);
-
-            if (mb_strlen($word) < 4 || $this->isKnownWord($word)) {
+        foreach ($matches[0] as $j => [$word, $offset]) {
+            if (mb_strlen(str_replace("'", '', $word)) < 4 || $this->isRecognised($word)) {
                 continue;
             }
 
-            if (isset($this->protectedWords[$lower])) {
+            if (self::looksLikeProperName($word, $words, $j)) {
                 continue;
             }
 
-            if (self::looksLikeProperName($word, $wordTokens, $j)) {
-                continue;
-            }
-
-            $prevWord = $j > 0 ? $wordTokens[$j - 1] : null;
-            $nextWord = $j < $len - 1 ? $wordTokens[$j + 1] : null;
-
-            $best = $this->findBestCandidate($word, $prevWord, $nextWord);
+            $best = $this->findBestCandidate($word, $words[$j - 1] ?? null, $words[$j + 1] ?? null);
 
             if ($best !== null && $best !== mb_strtolower($word)) {
-                $original = $tokens[$positions[$j]];
-                $tokens[$positions[$j]] = self::matchCase($original, $best);
+                $result .= substr($line, $end, $offset - $end) . self::matchCase($word, $best);
+                $end = $offset + strlen($word);
                 $corrections = Cast::asList($context['ngram_corrections'] ?? null);
                 $corrections[] = ['from' => $word, 'to' => $best];
                 $context['ngram_corrections'] = $corrections;
             }
         }
 
-        return implode('', $tokens);
+        return $result . substr($line, $end);
+    }
+
+    /**
+     * Whether a word, or each part of an elided one ("d'entreprise"), is known or protected.
+     */
+    private function isRecognised(string $word): bool
+    {
+        $isRecognised = fn (string $w): bool => $this->isKnownWord($w) || isset($this->protectedWords[mb_strtolower($w)]);
+
+        if ($isRecognised($word)) {
+            return true;
+        }
+
+        $parts = array_filter(explode("'", $word), fn (string $part): bool => mb_strlen($part) >= 2);
+
+        return str_contains($word, "'") && $parts !== [] && array_filter($parts, $isRecognised) === $parts;
     }
 
     /**
@@ -281,22 +288,21 @@ class NgramScorer implements PostProcessorInterface
         $bestCandidate = null;
         $bestScore = $threshold;
 
-        foreach ($this->unigrams as $candidate => $freq) {
-            $candidateStr = (string) $candidate;
-            if (abs(mb_strlen($candidateStr) - mb_strlen($lower)) > $this->maxEditDistance) {
+        $this->index ??= new VocabularyIndex($this->unigrams);
+
+        // "d'entreprise" is one edit away from "l'entreprise", but another article is another word.
+        $elision = substr($lower, 0, (int) strrpos($lower, "'"));
+
+        foreach ($this->index->neighbours($lower, $this->maxEditDistance) as [$candidate]) {
+            if (! str_starts_with($candidate, $elision)) {
                 continue;
             }
 
-            $dist = levenshtein($lower, $candidateStr);
-            if ($dist < 1 || $dist > $this->maxEditDistance) {
-                continue;
-            }
-
-            $candidateScore = $this->contextScore($candidateStr, $prev, $next);
+            $candidateScore = $this->contextScore($candidate, $prev, $next);
 
             if ($candidateScore > $bestScore) {
                 $bestScore = $candidateScore;
-                $bestCandidate = $candidateStr;
+                $bestCandidate = $candidate;
             }
         }
 

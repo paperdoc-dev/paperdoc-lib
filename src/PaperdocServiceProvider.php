@@ -9,6 +9,7 @@ use Paperdoc\Contracts\LlmAugmenterInterface;
 use Paperdoc\Contracts\OcrProcessorInterface;
 use Paperdoc\Llm\LlmAugmenter;
 use Paperdoc\Ocr\OcrManager;
+use Paperdoc\Ocr\PostProcessing\PipelineFactory;
 use Paperdoc\Ocr\TesseractOcrProcessor;
 use Paperdoc\Console\BuildDictionaryCommand;
 use Paperdoc\Console\TrainNgramCommand;
@@ -49,6 +50,7 @@ class PaperdocServiceProvider extends ServiceProvider
                 processor: $app->make(OcrProcessorInterface::class),
                 language: $config['language'] ?? 'auto',
                 minTextRatio: (float) ($config['min_text_ratio'] ?? 0.1),
+                pipeline: PipelineFactory::fromConfig((array) ($config['post_processing'] ?? [])),
                 poolSize: (int) $poolSize,
                 processTimeout: (int) ($config['process_timeout'] ?? 60),
             );

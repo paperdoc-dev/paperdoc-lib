@@ -37,7 +37,10 @@
     },
     "suggest": {
         "illuminate/support": "^11.0|^12.0 Required for Laravel integration (ServiceProvider, Facade)",
-        "ext-curl": "Preferred HTTP transport for the built-in LLM providers (falls back to PHP streams)"
+        "ext-curl": "Preferred HTTP transport for the built-in LLM providers (falls back to PHP streams)",
+        "ext-gd": "Thumbnails, image resizing, and images other than JPEG in PDF output",
+        "ext-imagick": "Thumbnails of PDF and TIFF files",
+        "ext-fileinfo": "Media type detection of images (a built-in fallback is used without it)"
     },
     "autoload": {
         "psr-4": {

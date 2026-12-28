@@ -20,14 +20,18 @@ use Paperdoc\Document\{
     Paragraph,
     Section,
     Table,
+    TableCell,
+    TableRow,
     TextRun,
     TextZone,
 };
+use Paperdoc\Document\Link\TextLink;
 use Paperdoc\Document\Style\{PageSetup, RunningElement, TextStyle, Watermark};
 use Paperdoc\Document\TableOfContents;
 use Paperdoc\Enum\{Alignment, VerticalAlignment};
-use Paperdoc\Support\Cast;
+use Paperdoc\Support\{Cast, Color, ImageSource};
 use Paperdoc\Support\Pdf\PdfEngine;
+use Paperdoc\Support\Text\Bidi;
 use Paperdoc\Support\TocResolver;
 
 /**
@@ -36,8 +40,29 @@ use Paperdoc\Support\TocResolver;
  * Utilise le PdfEngine interne pour générer des fichiers PDF 1.4 valides
  * incluant les éléments du modèle core v0.4.0 : titres typés, listes
  * ordonnées/à puces (nested), blockquotes, code blocks, tables et images.
- * Les hyperliens sont rendus avec un style visuel (souligné bleu) ;
- * les annotations cliquables seront ajoutées dans une itération future.
+ * Les hyperliens sont rendus avec un style visuel (souligné bleu) et
+ * une annotation cliquable.
+ *
+ * Inline text goes through two paths. A paragraph made of one plain run is
+ * handed to PdfEngine::writeWrappedText(). Anything richer (several runs,
+ * line breaks, footnotes) is composed here: runs are cut into pieces (words
+ * and spaces, each with its style), pieces fill lines, and every line is
+ * drawn on a single baseline ({@see composeLines()}, {@see drawLine()}).
+ *
+ * @phpstan-type InlineStyle array{font: string, size: float, rgb: array{float, float, float}, underline: bool, strikethrough: bool, highlight: ?string, spacing: float, link: ?TextLink}
+ * @phpstan-type InlineNote array{num: int, text: string}
+ * @phpstan-type InlinePiece array{text: string, width: float, style: InlineStyle, note: ?InlineNote}
+ * @phpstan-type InlineLine array{pieces: list<InlinePiece>, width: float, size: float, ascent: float, descent: float, last: bool, rtl: ?bool}
+ * @phpstan-type InlineSegment array{text: string, width: float, style: InlineStyle, gap: float, rtl: ?bool}
+ * @phpstan-type CellImage array{bytes: string, alt: string, width: float, height: float}
+ * @phpstan-type CellLine array{segments: list<InlineSegment>, size: float, notes: list<InlineNote>}
+ * @phpstan-type CellContent array{lines: list<CellLine>, images: list<CellImage>}
+ * @phpstan-type TableSlot array{cell: ?TableCell, from: int, to: int, rows: int}
+ * @phpstan-type TableSpan array{from: int, to: int, until: int}
+ * @phpstan-type TableGrid array{columns: list<int>, reach: int, widest: int, isIndexed: bool}
+ * @phpstan-type TableBox array{x: float, width: float, rows: int, content: CellContent}
+ * @phpstan-type TableLine array{boxes: list<TableBox>, header: bool}
+ * @phpstan-type TableLook array{padding: float, borderWidth: float, borderColor: ?string, headerBg: ?string, minHeight: float}
  */
 class PdfRenderer extends AbstractRenderer
 {
@@ -47,11 +72,21 @@ class PdfRenderer extends AbstractRenderer
     private array $embeddedFonts = [];
 
     /**
-     * Footnotes collected per physical page number (1-indexed).
+     * Footnotes of the page being written. They are printed at the bottom
+     * of the column that refers to them: the other columns of the page may
+     * already be full. Keyed by the x position of the column.
      *
-     * @var array<int, list<array{num: int, text: string}>>
+     * @var array<string, array{x: float, width: float, height: float, notes: list<InlineNote>}>
      */
-    private array $pageFootnotes = [];
+    private array $footnoteBands = [];
+
+    /**
+     * Footnotes of text zones the body left no room for. A zone is placed
+     * regardless of the text already written: its notes go on the next page.
+     *
+     * @var list<InlineNote>
+     */
+    private array $postponedNotes = [];
 
     private int $footnoteCounter = 0;
 
@@ -78,6 +113,12 @@ class PdfRenderer extends AbstractRenderer
      */
     private float $lastBlockLineHeight = 0.0;
 
+    /**
+     * How far the glyphs of the last line written by {@see writeInline()}
+     * reach below its baseline.
+     */
+    private float $lastLineDescent = 0.0;
+
     private ?TocResolver $tocResolver = null;
     private ?Watermark $watermark = null;
 
@@ -85,21 +126,27 @@ class PdfRenderer extends AbstractRenderer
 
     public function render(DocumentInterface $document): string
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'paperdoc_pdf_');
+        $this->totalPages = $this->countDeclaredPages($document);
 
-        try {
-            $this->buildPdf($document, $tmp);
+        $this->layout($document);
 
-            return file_get_contents($tmp) ?: '';
-        } finally {
-            @unlink($tmp);
+        // The total is printed from the first page on, but it is only known
+        // once the last one is laid out. Running elements sit in the page
+        // margins and never move the body, so a second pass has the same
+        // number of pages as the first.
+        $pageCount = $this->countLaidOutPages();
+
+        if ($pageCount !== $this->totalPages && $this->printsTotalPages($document)) {
+            $this->totalPages = $pageCount;
+            $this->layout($document);
         }
-    }
 
-    public function save(DocumentInterface $document, string $filename): void
-    {
-        $this->ensureDirectoryWritable($filename);
-        $this->buildPdf($document, $filename);
+        $pdf = $this->engine->output();
+
+        $this->engine->setOnNewPage(null);
+        $this->engine->setBeforeFlushPage(null);
+
+        return $pdf;
     }
 
     /**
@@ -139,7 +186,10 @@ class PdfRenderer extends AbstractRenderer
         return $style->getPdfFontName();
     }
 
-    private function buildPdf(DocumentInterface $document, string $filename): void
+    /**
+     * Lays the whole document out on a new engine.
+     */
+    private function layout(DocumentInterface $document): void
     {
         $this->engine = new PdfEngine();
 
@@ -151,7 +201,8 @@ class PdfRenderer extends AbstractRenderer
         $this->documentTitle = $document->getTitle();
         $this->lastBlockLineHeight = 0.0;
         $this->tocResolver = new TocResolver($document);
-        $this->pageFootnotes = [];
+        $this->footnoteBands = [];
+        $this->postponedNotes = [];
         $this->footnoteCounter = 0;
 
         $author = null;
@@ -181,8 +232,6 @@ class PdfRenderer extends AbstractRenderer
         $this->engine->setCreator($author !== null && $author !== ''
             ? $author
             : Cast::asString($document->getMetadata()['creator'] ?? null, 'Paperdoc'));
-
-        $this->totalPages = $this->countDeclaredPages($document);
 
         // Single source of truth for "what every brand-new physical page
         // must receive before any body content lands on it". Branched on
@@ -214,22 +263,44 @@ class PdfRenderer extends AbstractRenderer
                 $this->paintPageChrome();
             }
 
+            $firstPage = $this->engine->getCurrentPageNumber();
             $this->writeSection($section, $document);
             $isFirst = false;
+
+            // A section that drew nothing still owns the page it was given.
+            if ($this->engine->getCurrentPageNumber() === $firstPage) {
+                $this->keepBlankPage();
+            }
+        }
+
+        // The notes still waiting for a next page.
+        while ($this->postponedNotes !== []) {
+            $this->engine->newPage();
+        }
+
+        // A PDF without any page is rejected by viewers.
+        if ($isFirst) {
+            $this->keepBlankPage();
         }
 
         $this->currentSection = null;
-        $this->engine->save($filename);
-        $this->engine->setOnNewPage(null);
-        $this->engine->setBeforeFlushPage(null);
+    }
+
+    /**
+     * The engine only emits a page something was drawn on. Leaves an empty
+     * graphics state on a blank one that must be part of the document.
+     */
+    private function keepBlankPage(): void
+    {
+        if ($this->engine->getPageContentLength() === 0) {
+            $this->engine->wrapPageContentSince(0);
+        }
     }
 
     /**
      * Compte les pages "déclarées" : sections + PageBreaks explicites.
-     * Les sauts de page automatiques (déclenchés par needsNewPage()
-     * pour des images ou tableaux qui débordent) ne sont pas comptés
-     * ici — l'estimation reste suffisante pour le placeholder {pages}
-     * dans la grande majorité des cas.
+     * Première estimation de {pages}, exacte tant que rien ne déborde ;
+     * {@see render()} la compare au nombre de pages réellement produites.
      */
     private function countDeclaredPages(DocumentInterface $document): int
     {
@@ -245,6 +316,35 @@ class PdfRenderer extends AbstractRenderer
         }
 
         return max(1, $total);
+    }
+
+    /**
+     * Number of pages output() will emit. A page left blank by a trailing
+     * PageBreak is not one of them.
+     */
+    private function countLaidOutPages(): int
+    {
+        $current = $this->engine->getCurrentPageNumber();
+
+        return $this->engine->getPageContentLength() > 0 ? $current : max(1, $current - 1);
+    }
+
+    private function printsTotalPages(DocumentInterface $document): bool
+    {
+        foreach ($document->getSections() as $section) {
+            $running = [
+                $section->resolveHeader($this->documentHeader),
+                $section->resolveFooter($this->documentFooter),
+            ];
+
+            foreach ($running as $element) {
+                if ($element !== null && str_contains($element->getTemplate(), '{pages}')) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -283,6 +383,12 @@ class PdfRenderer extends AbstractRenderer
 
         $this->drawHeaderFooter();
         $this->lastBlockLineHeight = 0.0;
+
+        while ($this->postponedNotes !== [] && is_finite($this->footnoteReservation([$this->postponedNotes[0]]))) {
+            $this->addFootnotes([array_shift($this->postponedNotes)]);
+            // Even if nothing else is written on the page.
+            $this->keepBlankPage();
+        }
     }
 
     /**
@@ -316,19 +422,19 @@ class PdfRenderer extends AbstractRenderer
         );
         $this->engine->setColumns($setup->getColumnCount(), $setup->getColumnGap());
 
-        if ($setup->getBackgroundColor() !== null) {
-            $this->engine->drawPageBackgroundColor($setup->getBackgroundColor());
+        $bgColor = $this->fillColor($setup->getBackgroundColor());
+        if ($bgColor !== null) {
+            $this->engine->drawPageBackgroundColor($bgColor);
         }
 
         $bgImage = $setup->getBackgroundImage();
         if ($bgImage !== null) {
-            $tmpPath = $this->resolveImagePath($bgImage);
-            if ($tmpPath !== null) {
-                $this->engine->drawPageBackgroundImage($tmpPath, $setup->getBackgroundSize());
-                if ($this->isTempFile($tmpPath, $bgImage)) {
-                    @unlink($tmpPath);
-                }
-            }
+            // Painted on every page: the engine reads a file once, and
+            // recognises it by its path from then on.
+            $data = $bgImage->getData() ?? '';
+            $data !== ''
+                ? $this->engine->drawPageBackgroundImageData($data, $setup->getBackgroundSize())
+                : $this->engine->drawPageBackgroundImage($bgImage->getSrc(), $setup->getBackgroundSize());
         }
     }
 
@@ -355,6 +461,7 @@ class PdfRenderer extends AbstractRenderer
         $beforeOffset = $this->engine->getPageContentLength();
         $beforePage   = $this->engine->getCurrentPageNumber();
         $startCursorY = $this->engine->getCursorY();
+        $marks        = $this->engine->getMarkState();
 
         foreach ($section->getElements() as $element) {
             $this->writeBlock($element, $document, 0);
@@ -397,8 +504,9 @@ class PdfRenderer extends AbstractRenderer
 
         $this->engine->wrapPageContentSince(
             offset: $beforeOffset,
-            prefix: sprintf('1 0 0 1 0 %.2f cm', $dy),
+            prefix: sprintf('1 0 0 1 0 %.2F cm', $dy),
         );
+        $this->engine->translateSince($marks, $dy);
     }
 
     /* =============================================================
@@ -495,9 +603,9 @@ class PdfRenderer extends AbstractRenderer
             $element instanceof CodeBlock      => $this->writeCodeBlock($element, $document, $indent),
             $element instanceof Bookmark       => $this->engine->registerAnchor($element->getId()),
             $element instanceof Table          => $this->writeTable($element, $document),
-            $element instanceof Image          => $this->writeImage($element),
+            $element instanceof Image          => $this->writeImage($element, $document),
             $element instanceof TextZone       => $this->writeTextZone($element, $document),
-            $element instanceof HorizontalRule => $this->writeHorizontalRule($element),
+            $element instanceof HorizontalRule => $this->writeHorizontalRule($element, $document),
             $element instanceof TableOfContents => $this->writeTableOfContents($element, $document),
             $element instanceof PageBreak      => $this->handlePageBreak(),
             default                            => null,
@@ -521,10 +629,12 @@ class PdfRenderer extends AbstractRenderer
 
     private function handlePageBreak(): void
     {
-        // The engine's onNewPage hook (set in buildPdf) calls
+        // The engine's onNewPage hook (set in layout()) calls
         // paintPageChrome(), which already replays geometry +
         // background + header/footer AND resets lastBlockLineHeight.
-        // So an explicit PageBreak now reduces to a single newPage().
+        // So an explicit PageBreak now reduces to a single newPage() —
+        // once the page it closes is certain to be kept, even blank.
+        $this->keepBlankPage();
         $this->engine->newPage();
     }
 
@@ -543,17 +653,13 @@ class PdfRenderer extends AbstractRenderer
      *  - overlap if `ascender_pt > lastBlockLineHeight`
      *  - reservation = max(0, ascender_pt - lastBlockLineHeight)
      */
-    private function reserveAscentFor(float $fontSize, string $fontName, float $userSpaceBefore): float
+    private function reserveAscentFor(float $ascentPt, float $userSpaceBefore): float
     {
         if ($this->lastBlockLineHeight <= 0.0) {
             return $userSpaceBefore;
         }
 
-        $ascentEm  = $this->engine->getFontMetrics($fontName)['ascender'];
-        $ascentPt  = $ascentEm * $fontSize / 1000.0;
-        $needed    = max(0.0, $ascentPt - $this->lastBlockLineHeight);
-
-        return max($userSpaceBefore, $needed);
+        return max($userSpaceBefore, $ascentPt - $this->lastBlockLineHeight);
     }
 
     /* =============================================================
@@ -588,30 +694,126 @@ class PdfRenderer extends AbstractRenderer
             default => 6.0,
         };
 
-        // Outline entry + named destination BEFORE moving the cursor,
-        // so the viewport target includes the heading's breathing space.
-        $anchorY = min($this->engine->getPageHeight(), $this->engine->getCursorY() + 4.0);
-        $this->engine->addOutlineEntry($level, $heading->getPlainText(), $anchorY);
-
-        $anchor = $this->tocResolver?->anchorFor($heading) ?? ($heading->hasId() ? $heading->getId() : '');
-        if ($anchor !== '') {
-            $this->engine->registerAnchor($anchor, $anchorY);
-        }
-
-        $this->engine->moveCursorY(-($spaceBefore + $ascent));
+        $runs = [];
 
         foreach ($heading->getRuns() as $run) {
             $style = $run->getStyle() ?? $document->getDefaultTextStyle();
-            $headingStyle = TextStyle::make()
-                ->setFontFamily($style->getFontFamily())
+            $runs[] = $this->restyle($run, (clone $style)
                 ->setFontSize($size)
                 ->setColor($style->getColor() === '#000000' ? '#1F3763' : $style->getColor())
-                ->setBold();
-            $styledRun = new TextRun($run->getText(), $headingStyle, $run->getLink());
-            $this->writeTextRun($styledRun, $document, 1.15, $indent);
+                ->setBold());
         }
 
+        $gap = $this->fitHeadingGap($spaceBefore + $ascent, $size * 1.15, $runs, $document, $indent);
+
+        $this->openHeading(
+            $level,
+            $heading->getPlainText(),
+            $this->tocResolver?->anchorFor($heading) ?? ($heading->hasId() ? $heading->getId() : ''),
+            $gap + $size * 1.15,
+            $runs,
+        );
+
+        $this->engine->moveCursorY(-$gap);
+        $this->writeInline($runs, $document, 1.15, $indent);
         $this->engine->moveCursorY(-$spaceAfter);
+    }
+
+    /**
+     * Same as {@see openHeading()} for a paragraph with a heading level. The
+     * resolver decides which ones are headings: not a blank one.
+     *
+     * @param list<TextRun> $runs
+     */
+    private function openHeadingParagraph(Paragraph $paragraph, float $height, array $runs): void
+    {
+        $level  = $paragraph->getStyle()?->getHeadingLevel();
+        $anchor = $this->tocResolver?->anchorFor($paragraph) ?? '';
+
+        if ($level !== null && $anchor !== '') {
+            $this->openHeading($level, $paragraph->getPlainText(), $anchor, $height, $runs);
+        }
+    }
+
+    /**
+     * Records the outline entry and the named destination of a heading
+     * about to be written — BEFORE the cursor moves, so the viewport target
+     * includes its breathing space, but once it is certain that the page
+     * the heading is printed on is the current one.
+     *
+     * @param float         $height from the cursor to the bottom of the first line
+     * @param list<TextRun> $runs
+     */
+    private function openHeading(int $level, string $text, string $anchor, float $height, array $runs): void
+    {
+        $this->makeRoom($height, $this->notesOfRuns($runs));
+
+        $anchorY = min($this->engine->getPageHeight(), $this->engine->getCursorY() + 4.0);
+        $this->engine->addOutlineEntry($level, $text, $anchorY);
+
+        if ($anchor !== '') {
+            $this->engine->registerAnchor($anchor, $anchorY);
+        }
+    }
+
+    /**
+     * The gap above a heading, reduced on a page too small for both: the
+     * whole of it would push the heading of a label to a next page that has
+     * no more room.
+     *
+     * @param list<TextRun> $runs
+     */
+    private function fitHeadingGap(float $gap, float $lineHeight, array $runs, DocumentInterface $document, float $indent): float
+    {
+        $room = $this->bodyHeight();
+
+        if ($gap * 4.0 <= $room || $runs === []) {
+            return $gap;
+        }
+
+        $notes = $this->notesOfRuns($runs);
+        $room -= $notes !== [] ? min($this->footnotesHeight($notes, $this->engine->getColumnWidth()), $this->footnoteLimit()) : 0.0;
+
+        $firstNote = $this->footnoteCounter;
+        $width     = max(1.0, $this->engine->getColumnWidth() - $this->capIndent($indent));
+        $lines     = $this->composeLines($runs, $document, $width);
+        $ascent    = $lines->current()['ascent'];
+        $height    = iterator_count($lines) * $lineHeight;
+        $this->footnoteCounter = $firstNote;
+
+        if ($gap + $height <= $room) {
+            return $gap;
+        }
+
+        // Rounding must not push the last line to the next page.
+        $gap = min($gap, $room - ($height < $room ? $height : $lineHeight) - 0.01);
+
+        // Nothing to be separated from at the top of a page: the glyphs
+        // only have to be on it, and what follows may fit too.
+        if ($this->isAtPageTop()) {
+            $gap = min($gap, $ascent - $this->engine->getTopMargin());
+        }
+
+        return max(0.0, $gap);
+    }
+
+    /**
+     * Notes of runs that are not numbered yet, to measure them.
+     *
+     * @param  list<TextRun> $runs
+     * @return list<InlineNote>
+     */
+    private function notesOfRuns(array $runs): array
+    {
+        $notes = [];
+
+        foreach ($runs as $run) {
+            if ($run->getFootnote() !== null) {
+                $notes[] = ['num' => 0, 'text' => $run->getFootnote()->getText()];
+            }
+        }
+
+        return $notes;
     }
 
     /* =============================================================
@@ -650,50 +852,31 @@ class PdfRenderer extends AbstractRenderer
             $spaceAfter  = max($spaceAfter, 8.0);
         }
 
+        $runs = [];
+
+        foreach ($paragraph->getRuns() as $run) {
+            $runs[] = $headingFont !== null && $run->getStyle() === null
+                ? $this->restyle($run, TextStyle::make()->setFontSize($headingFont)->setBold())
+                : $run;
+        }
+
+        if ($headingLevel !== null) {
+            $spaceBefore = $this->fitHeadingGap($spaceBefore, $headingFont * $lineSpacing, $runs, $document, $indent);
+            $this->openHeadingParagraph($paragraph, $spaceBefore + $headingFont * $lineSpacing, $runs);
+        }
+
         // Reserve enough vertical space so the new paragraph's ascender
         // doesn't overlap the previous paragraph's baseline (otherwise a
         // small "eyebrow" line followed by a 28pt title would visibly
         // collide on the eyebrow's baseline). See reserveAscentFor().
-        $firstRun       = $paragraph->getRuns()[0] ?? null;
-        $firstRunStyle  = ($headingFont !== null && ($firstRun?->getStyle()) === null)
-            ? TextStyle::make()->setFontSize($headingFont)->setBold()
-            : ($firstRun?->getStyle() ?? $document->getDefaultTextStyle());
-        $effectiveSpaceBefore = $this->reserveAscentFor(
-            $firstRunStyle->getFontSize(),
-            $this->resolveFontName($firstRunStyle),
-            $spaceBefore,
-        );
-
-        if ($effectiveSpaceBefore > 0) {
-            $this->engine->moveCursorY(-$effectiveSpaceBefore);
-        }
-
-        $lastFontSize = $firstRunStyle->getFontSize();
-
-        foreach ($paragraph->getRuns() as $i => $run) {
-            $runStyle = $run->getStyle();
-            $isFirstRun = ($i === 0);
-            $runIndent  = $isFirstRun ? $firstLineIndent : 0.0;
-
-            if ($headingFont !== null && $runStyle === null) {
-                $headingStyle = TextStyle::make()
-                    ->setFontSize($headingFont)
-                    ->setBold();
-                $styledRun = new TextRun($run->getText(), $headingStyle);
-                $this->writeTextRun($styledRun, $document, $lineSpacing, $indent, $align, $runIndent);
-                $lastFontSize = $headingStyle->getFontSize();
-            } else {
-                $this->writeTextRun($run, $document, $lineSpacing, $indent, $align, $runIndent);
-                $lastFontSize = ($runStyle ?? $document->getDefaultTextStyle())->getFontSize();
-            }
-        }
+        $lastLineHeight = $this->writeInline($runs, $document, $lineSpacing, $indent, $align, $firstLineIndent, $spaceBefore);
 
         // Track the trailing line height so the next block can compute
         // its own ascent reservation (only meaningful if the paragraph
         // actually rendered something — empty paragraphs leave the
         // previous trailing metric unchanged).
-        if ($paragraph->getRuns() !== []) {
-            $this->lastBlockLineHeight = $lastFontSize * $lineSpacing;
+        if ($runs !== []) {
+            $this->lastBlockLineHeight = $lastLineHeight;
         }
 
         if ($spaceAfter > 0) {
@@ -701,120 +884,1009 @@ class PdfRenderer extends AbstractRenderer
         }
     }
 
-    private function writeTextRun(
-        TextRun $run,
+    /* =============================================================
+     | Inline text
+     |============================================================= */
+
+    /**
+     * Writes the runs of one paragraph from the cursor down, moving on to
+     * the next column or page as needed.
+     *
+     * @param list<TextRun> $runs
+     * @param float         $firstLineIndent shift of the first line; negative for a hanging indent
+     * @param float|null    $spaceBefore     gap above the first line, widened when its glyphs would
+     *                                       reach the previous baseline; null when the caller has
+     *                                       already placed the cursor
+     * @return float height of the last line
+     */
+    private function writeInline(
+        array $runs,
         DocumentInterface $document,
         float $lineSpacing,
-        float $indent = 0,
+        float $indent = 0.0,
         string $align = 'left',
         float $firstLineIndent = 0.0,
-    ): void {
-        $style = $run->getStyle() ?? $document->getDefaultTextStyle();
-        $link = $run->getLink();
+        ?float $spaceBefore = null,
+    ): float {
+        $this->restoreFootnoteBand();
 
-        if ($link !== null) {
-            $style = TextStyle::make()
-                ->setFontFamily($style->getFontFamily())
-                ->setFontSize($style->getFontSize())
-                ->setBold($style->isBold())
-                ->setItalic($style->isItalic())
-                ->setUnderline(true)
-                ->setStrikethrough($style->isStrikethrough())
-                ->setHighlight($style->getHighlight())
-                ->setLetterSpacing($style->getLetterSpacing())
-                ->setColor($style->getColor() === '#000000' ? '#0563C1' : $style->getColor());
+        $indent = $this->capIndent($indent);
+
+        // The engine knows one reservation for the whole page: with notes in a
+        // multi-column flow, each line has to be placed from here. So it has
+        // when notes wait for the next page.
+        $enginePaginates = $this->postponedNotes === []
+            && ($this->footnoteBands === [] || $this->engine->getColumnCount() === 1);
+
+        if ($enginePaginates && count($runs) === 1 && $this->isPlainRun($runs[0], $document)
+            // It would look for a page with room for the line, and leave a
+            // blank one behind where there is none.
+            && ($runs[0]->getStyle() ?? $document->getDefaultTextStyle())->getFontSize() * $lineSpacing <= $this->bodyHeight()) {
+            return $this->writePlainRun($runs[0], $document, $lineSpacing, $indent, $align, $firstLineIndent, $spaceBefore);
         }
 
-        $fontName = $this->resolveFontName($style);
-        $fontSize = $style->getFontSize();
-        [$r, $g, $b] = $style->getColorRgb();
+        $width = max(1.0, $this->engine->getColumnWidth() - $indent);
+        $lines = $this->composeLines($runs, $document, $width, $firstLineIndent);
 
-        // Open a link scope so every line the engine emits for this run
-        // records a clickable rectangle (multi-line and page-spanning
-        // links included). External URLs become URI actions; anchor-only
-        // links resolve to the named destination registered by the
-        // matching Bookmark / Heading id.
-        if ($link !== null) {
-            if ($link->getUrl() !== '') {
-                $this->engine->beginLink($link->getHref());
-            } else {
-                $this->engine->beginLink(null, $link->getAnchor());
+        if ($spaceBefore !== null) {
+            $gap = $this->reserveAscentFor($lines->valid() ? $lines->current()['ascent'] : 0.0, $spaceBefore);
+            $this->engine->moveCursorY(-max(0.0, $gap));
+        }
+
+        $previous = null;
+        $height   = 0.0;
+
+        // Not a foreach: a paragraph without runs has no line, and an
+        // exhausted generator cannot be traversed.
+        for (; $lines->valid(); $lines->next()) {
+            $line = $lines->current();
+
+            // A line set in a bigger font than the one above needs more
+            // room than the height of that one leaves.
+            if ($previous !== null && $line['size'] > $previous['size']) {
+                $this->engine->moveCursorY(-max(0.0, $line['ascent'] + $previous['descent'] - $height));
             }
-        }
 
-        $this->engine->setTextDecorations(
-            $style->isUnderline(),
-            $style->isStrikethrough(),
-            $style->getHighlight(),
-        );
+            $height = $line['size'] * $lineSpacing;
+            $notes  = $this->notesOf($line);
+            $this->makeRoom($height, $notes);
+            $this->addFootnotes($notes);
 
-        try {
-            $this->engine->writeWrappedText(
-                text:            $run->getText(),
-                fontName:        $fontName,
-                fontSize:        $fontSize,
-                r:               $r,
-                g:               $g,
-                b:               $b,
-                maxWidth:        max(0.0, $this->engine->getColumnWidth() - $indent),
-                lineSpacing:     $lineSpacing,
-                x:               $this->engine->getColumnOriginX() + $indent,
-                align:           $align,
-                letterSpacing:   $style->getLetterSpacing(),
-                firstLineIndent: $firstLineIndent,
+            $shift = $previous === null ? $firstLineIndent : 0.0;
+            $this->drawLine(
+                $line,
+                $this->engine->getColumnOriginX() + $indent + $shift,
+                $this->engine->getCursorY(),
+                $width - $shift,
+                $align,
             );
-
-            if ($run->getFootnote() !== null) {
-                $this->writeFootnoteMarker($run->getFootnote()->getText(), $document, $lineSpacing, $indent, $align);
-            }
-        } finally {
-            $this->engine->clearTextDecorations();
-            if ($link !== null) {
-                $this->engine->endLink();
-            }
+            $this->engine->moveCursorY(-$height);
+            $previous = $line;
+            $this->lastLineDescent = $line['descent'];
         }
+
+        return $height;
     }
 
-    private function writeFootnoteMarker(
-        string $text,
+    /**
+     * An indentation leaves a third of the column to the text, however deep
+     * the lists are nested: past the column, there would be nothing to wrap
+     * in and the text would be drawn off the page.
+     */
+    private function capIndent(float $indent): float
+    {
+        return max(0.0, min($indent, $this->engine->getColumnWidth() * 2.0 / 3.0));
+    }
+
+    /**
+     * Whether the engine can wrap and write the run on its own.
+     */
+    private function isPlainRun(TextRun $run, DocumentInterface $document): bool
+    {
+        if ($run->getFootnote() !== null) {
+            return false;
+        }
+
+        // The engine drops the spaces a text starts with, which may be an
+        // indentation: see tokenizeRuns().
+        $text = $run->getText();
+
+        return ! str_starts_with($text, '  ') && ! str_starts_with($text, "\t")
+            && ! (str_starts_with($text, ' ') && $this->isMonospaced($this->resolveFontName($run->getStyle() ?? $document->getDefaultTextStyle())));
+    }
+
+    private function writePlainRun(
+        TextRun $run,
         DocumentInterface $document,
         float $lineSpacing,
         float $indent,
         string $align,
-    ): void {
-        $this->footnoteCounter++;
-        $number = $this->footnoteCounter;
-        $page = $this->engine->getCurrentPageNumber();
-        $this->pageFootnotes[$page][] = ['num' => $number, 'text' => $text];
-        $this->engine->setReservedBottom($this->estimatePageFootnotesHeight($page));
+        float $firstLineIndent,
+        ?float $spaceBefore,
+    ): float {
+        $style   = $this->inlineStyle($run->getStyle() ?? $document->getDefaultTextStyle(), $run->getLink());
+        $metrics = $this->engine->getFontMetrics($style['font']);
 
-        $base = $document->getDefaultTextStyle();
-        $markerStyle = TextStyle::make()
-            ->setFontFamily($base->getFontFamily())
-            ->setFontSize(max(7.0, $base->getFontSize() - 3.0))
-            ->setColor($base->getColor());
+        $this->lastLineDescent = -$metrics['descender'] * $style['size'] / 1000.0;
 
-        $this->writeTextRun(
-            new TextRun(sprintf('[%d]', $number), $markerStyle),
-            $document,
-            $lineSpacing,
-            $indent,
-            $align,
-        );
+        if ($spaceBefore !== null) {
+            $ascent = $metrics['ascender'] * $style['size'] / 1000.0;
+            $this->engine->moveCursorY(-max(0.0, $this->reserveAscentFor($ascent, $spaceBefore)));
+        }
+
+        // The engine moves on by one column only, which may start as low as
+        // this one.
+        $this->makeRoom($style['size'] * $lineSpacing);
+        $this->beginInlineStyle($style);
+
+        try {
+            $this->engine->writeWrappedText(
+                text:            $run->getText(),
+                fontName:        $style['font'],
+                fontSize:        $style['size'],
+                r:               $style['rgb'][0],
+                g:               $style['rgb'][1],
+                b:               $style['rgb'][2],
+                maxWidth:        max(1.0, $this->engine->getColumnWidth() - $indent),
+                lineSpacing:     $lineSpacing,
+                x:               $this->engine->getColumnOriginX() + $indent,
+                align:           $align,
+                letterSpacing:   $style['spacing'],
+                firstLineIndent: $firstLineIndent,
+            );
+        } finally {
+            $this->endInlineStyle();
+        }
+
+        return $style['size'] * $lineSpacing;
     }
 
     /**
-     * @return float Estimated height of the footnote band for a page
+     * The same run with another style: its link and its footnote stay.
      */
-    private function estimatePageFootnotesHeight(int $page): float
+    private function restyle(TextRun $run, TextStyle $style): TextRun
     {
-        $notes = $this->pageFootnotes[$page] ?? [];
-        if ($notes === []) {
-            return 0.0;
+        return new TextRun($run->getText(), $style, $run->getLink(), $run->getFootnote());
+    }
+
+    /**
+     * @param  bool $marksLinks give links the look of one (underlined, blue
+     *                          unless coloured); a text zone is designed as
+     *                          a whole and keeps the style of its runs
+     * @return InlineStyle
+     */
+    private function inlineStyle(TextStyle $style, ?TextLink $link, bool $marksLinks = true): array
+    {
+        if ($link !== null && $marksLinks) {
+            $style = (clone $style)
+                ->setUnderline(true)
+                ->setColor($style->getColor() === '#000000' ? '#0563C1' : $style->getColor());
         }
 
-        // Separator + gap + ~1.25 lines per note at ~9pt.
-        return 18.0 + (count($notes) * 12.0);
+        return [
+            'font'          => $this->resolveFontName($style),
+            'size'          => $style->getFontSize(),
+            'rgb'           => $style->getColorRgb(),
+            'underline'     => $style->isUnderline(),
+            'strikethrough' => $style->isStrikethrough(),
+            'highlight'     => $this->fillColor($style->getHighlight()),
+            'spacing'       => $style->getLetterSpacing(),
+            'link'          => $link,
+        ];
+    }
+
+    /**
+     * Opens a link scope so every line the engine emits records a clickable
+     * rectangle (multi-line and page-spanning links included). External URLs
+     * become URI actions; anchor-only links resolve to the named destination
+     * registered by the matching Bookmark / Heading id.
+     *
+     * @param InlineStyle $style
+     */
+    private function beginInlineStyle(array $style): void
+    {
+        if ($style['link'] !== null) {
+            $style['link']->getUrl() !== ''
+                ? $this->engine->beginLink($style['link']->getHref())
+                : $this->engine->beginLink(null, $style['link']->getAnchor());
+        }
+
+        $this->engine->setTextDecorations($style['underline'], $style['strikethrough'], $style['highlight']);
+    }
+
+    private function endInlineStyle(): void
+    {
+        $this->engine->clearTextDecorations();
+        $this->engine->endLink();
+    }
+
+    private function isMonospaced(string $fontName): bool
+    {
+        return str_starts_with($fontName, 'Courier');
+    }
+
+    /**
+     * Cuts runs into the units lines are made of: a word (several pieces
+     * when it changes style half-way), a sequence of spaces, or a line break
+     * (an empty unit). The marker of a footnote belongs to the word before
+     * it, so both are always on the same line — and on the same page.
+     *
+     * One unit at a time: a piece takes far more memory than its text, and
+     * a paragraph has no maximum length.
+     *
+     * @param  list<TextRun> $runs
+     * @return \Generator<int, list<InlinePiece>>
+     */
+    private function tokenizeRuns(array $runs, DocumentInterface $document, bool $marksLinks): \Generator
+    {
+        $word      = [];
+        $isAtStart = true;
+
+        foreach ($runs as $run) {
+            $style  = $this->inlineStyle($run->getStyle() ?? $document->getDefaultTextStyle(), $run->getLink(), $marksLinks);
+            $text   = preg_replace('/\R/u', "\n", $run->getText()) ?? str_replace(["\r\n", "\r"], "\n", $run->getText());
+            $text   = str_replace("\t", '    ', $text);
+            $length = strlen($text);
+            $offset = 0;
+
+            while ($offset < $length) {
+                $isBreak = $text[$offset] === "\n";
+                $spaces  = strspn($text, ' ', $offset);
+                $part    = substr($text, $offset, $isBreak ? 1 : ($spaces > 0 ? $spaces : strcspn($text, " \n", $offset)));
+                $offset += strlen($part);
+
+                if (! $isBreak && $spaces === 0) {
+                    $word[] = $this->piece($part, $style);
+
+                    continue;
+                }
+
+                if ($word !== []) {
+                    yield $word;
+                    $word      = [];
+                    $isAtStart = false;
+                }
+
+                if ($isBreak) {
+                    yield [];
+                    $isAtStart = true;
+
+                    continue;
+                }
+
+                // One space at the start of a line is a leftover of inline
+                // markup; more, or any in a code font, are indentation.
+                if (! $isAtStart || $spaces > 1 || $this->isMonospaced($style['font'])) {
+                    yield [$this->piece($part, $style)];
+                    $isAtStart = false;
+                }
+            }
+
+            if ($run->getFootnote() !== null) {
+                $base = $document->getDefaultTextStyle();
+                $note = ['num' => ++$this->footnoteCounter, 'text' => $run->getFootnote()->getText()];
+                $markerStyle = $this->inlineStyle(
+                    TextStyle::make()
+                        ->setFontFamily($base->getFontFamily())
+                        ->setFontSize(max(7.0, $base->getFontSize() - 3.0))
+                        ->setColor($base->getColor()),
+                    null,
+                );
+
+                $word[] = $this->piece(sprintf('[%d]', $note['num']), $markerStyle, $note);
+            }
+        }
+
+        if ($word !== []) {
+            yield $word;
+        }
+    }
+
+    /**
+     * @param  InlineStyle     $style
+     * @param  InlineNote|null $note
+     * @return InlinePiece
+     */
+    private function piece(string $text, array $style, ?array $note = null): array
+    {
+        return [
+            'text'  => $text,
+            // Letter spacing also separates the last glyph of a piece from
+            // the first one of the next.
+            'width' => $this->engine->measureTextWidth($text, $style['font'], $style['size'], $style['spacing']) + $style['spacing'],
+            'style' => $style,
+            'note'  => $note,
+        ];
+    }
+
+    /**
+     * Fills lines with the runs of one paragraph, one line at a time (see
+     * {@see tokenizeRuns()}): at least one, unless there are no runs.
+     *
+     * @param  list<TextRun> $runs
+     * @return \Generator<int, InlineLine>
+     */
+    private function composeLines(
+        array $runs,
+        DocumentInterface $document,
+        float $width,
+        float $firstLineIndent = 0.0,
+        bool $marksLinks = true,
+    ): \Generator {
+        if ($runs === []) {
+            return;
+        }
+
+        $rtl = null;
+
+        foreach ($runs as $run) {
+            $rtl ??= Bidi::paragraphDirection($run->getText());
+        }
+
+        // What an empty line is as tall as.
+        $blank = $this->inlineStyle($runs[0]->getStyle() ?? $document->getDefaultTextStyle(), null);
+
+        $isFirst = true;
+        $pieces  = [];
+        $used    = 0.0;
+        $hasWord = false;
+        $wrapped = false;
+
+        foreach ($this->tokenizeRuns($runs, $document, $marksLinks) as $unit) {
+            if ($unit === []) {
+                yield $this->makeLine($pieces, true, $rtl, $blank);
+                [$pieces, $used, $hasWord, $wrapped, $isFirst] = [[], 0.0, false, false, false];
+
+                continue;
+            }
+
+            $unitWidth = array_sum(array_column($unit, 'width'));
+
+            if ($unit[0]['text'][0] === ' ') {
+                // The spaces a line was broken at are not carried over.
+                if ($pieces !== [] || ! $wrapped) {
+                    $pieces[] = $unit[0];
+                    $used += $unitWidth;
+                }
+
+                continue;
+            }
+
+            $budget = $width - ($isFirst ? $firstLineIndent : 0.0) + 0.001;
+
+            if ($hasWord && $used + $unitWidth > $budget) {
+                yield $this->makeLine($pieces, false, $rtl, $blank);
+                [$pieces, $used, $wrapped, $isFirst] = [[], 0.0, true, false];
+                $budget = $width + 0.001;
+            }
+
+            if ($used + $unitWidth > $budget) {
+                // An indentation that leaves no room for the text is dropped.
+                if ($pieces !== [] && ! $this->startsWithin($unit[0], $budget - $used)) {
+                    [$pieces, $used] = [[], 0.0];
+                }
+
+                foreach ($this->breakWord($unit, $budget - $used, $width) as $i => $fragment) {
+                    if ($i > 0) {
+                        yield $this->makeLine($pieces, false, $rtl, $blank);
+                        [$pieces, $used, $wrapped, $isFirst] = [[], 0.0, true, false];
+                    }
+
+                    $pieces = [...$pieces, ...$fragment];
+                    $used += array_sum(array_column($fragment, 'width'));
+                }
+            } else {
+                $pieces = [...$pieces, ...$unit];
+                $used += $unitWidth;
+            }
+
+            $hasWord = true;
+        }
+
+        if ($pieces !== [] || $isFirst) {
+            yield $this->makeLine($pieces, true, $rtl, $blank);
+        }
+    }
+
+    /**
+     * Cuts a word longer than a line — an endless URL, or a whole sentence
+     * in a script that does not separate words with spaces.
+     *
+     * @param  list<InlinePiece> $word
+     * @return non-empty-list<list<InlinePiece>> what goes on each line
+     */
+    private function breakWord(array $word, float $firstWidth, float $width): array
+    {
+        $fragments = [[]];
+        $room      = $firstWidth;
+
+        foreach ($word as $piece) {
+            if ($fragments[count($fragments) - 1] !== [] && ! $this->startsWithin($piece, $room)) {
+                $fragments[] = [];
+                $room = $width;
+            }
+
+            if ($piece['width'] <= $room || $piece['note'] !== null) {
+                $fragments[count($fragments) - 1][] = $piece;
+                $room -= $piece['width'];
+
+                continue;
+            }
+
+            $style = $piece['style'];
+            $parts = $this->engine->wrapText($piece['text'], $style['font'], $style['size'], $width, $style['spacing'], max(0.0, $room));
+
+            foreach ($parts as $i => $part) {
+                if ($i > 0) {
+                    $fragments[] = [];
+                    $room = $width;
+                }
+
+                $piece = $this->piece($part, $style);
+                $fragments[count($fragments) - 1][] = $piece;
+                $room -= $piece['width'];
+            }
+        }
+
+        return $fragments;
+    }
+
+    /**
+     * Whether a piece, or at least its first character, fits in the room
+     * left on a line. The marker of a footnote is never cut.
+     *
+     * @param InlinePiece $piece
+     */
+    private function startsWithin(array $piece, float $room): bool
+    {
+        if ($piece['width'] <= $room || $piece['note'] !== null) {
+            return $piece['width'] <= $room;
+        }
+
+        return preg_match('/\A\X/u', $piece['text'], $first) === 1
+            && $this->piece($first[0], $piece['style'])['width'] <= $room;
+    }
+
+    /**
+     * @param  list<InlinePiece> $pieces
+     * @param  bool              $last  the paragraph, or the text before a line break, ends here
+     * @param  InlineStyle       $blank style giving its height to an empty line
+     * @return InlineLine
+     */
+    private function makeLine(array $pieces, bool $last, ?bool $rtl, array $blank): array
+    {
+        while ($pieces !== [] && $pieces[count($pieces) - 1]['text'][0] === ' ') {
+            array_pop($pieces);
+        }
+
+        $size    = 0.0;
+        $ascent  = 0.0;
+        $descent = 0.0;
+
+        foreach ($pieces !== [] ? array_column($pieces, 'style') : [$blank] as $style) {
+            $metrics = $this->engine->getFontMetrics($style['font']);
+            $size    = max($size, $style['size']);
+            $ascent  = max($ascent, $metrics['ascender'] * $style['size'] / 1000.0);
+            $descent = max($descent, -$metrics['descender'] * $style['size'] / 1000.0);
+        }
+
+        return [
+            'pieces'  => $pieces,
+            'width'   => (float) array_sum(array_column($pieces, 'width')),
+            'size'    => $size,
+            'ascent'  => $ascent,
+            'descent' => $descent,
+            'last'    => $last,
+            'rtl'     => $rtl,
+        ];
+    }
+
+    /**
+     * Draws a composed line inside [x, x + width].
+     *
+     * @param InlineLine $line
+     */
+    private function drawLine(array $line, float $x, float $baselineY, float $width, string $align): void
+    {
+        $slack = max(0.0, $width - $line['width']);
+        $x += match ($align) {
+            'right'  => $slack,
+            'center' => $slack / 2.0,
+            default  => 0.0,
+        };
+
+        [$stretch, $tracking] = $align === 'justify' && ! $line['last'] ? $this->justification($line, $slack) : [0.0, 0.0];
+
+        $segments = $this->visualSegments($line, $stretch);
+
+        if ($tracking > 0.0) {
+            foreach ($segments as $i => $segment) {
+                $segments[$i]['width'] += $tracking * $this->glyphCount($segment['text'], $segment['style']);
+                $segments[$i]['style']['spacing'] += $tracking;
+            }
+        }
+
+        $this->drawSegments($segments, $x, $baselineY);
+    }
+
+    /**
+     * @param list<InlineSegment> $segments
+     */
+    private function drawSegments(array $segments, float $x, float $baselineY): void
+    {
+        foreach ($segments as $segment) {
+            $this->drawSegment($segment, $x, $baselineY);
+            $x += $segment['width'] + $segment['gap'];
+        }
+    }
+
+    /**
+     * @param InlineSegment $segment
+     */
+    private function drawSegment(array $segment, float $x, float $baselineY): void
+    {
+        ['text' => $text, 'style' => $style] = $segment;
+        $trimmed = ltrim($text, ' ');
+
+        [$r, $g, $b] = $style['rgb'];
+        $isBare = $trimmed === '' || $style['link'] === null && $style['spacing'] === 0.0 && ! $style['underline']
+            && ! $style['strikethrough'] && $style['highlight'] === null;
+
+        // Wrapping ignores leading spaces: step over them instead. In a
+        // right-to-left text they are on the right already.
+        if (! $isBare && $trimmed !== $text && $segment['rtl'] !== true) {
+            $x += $this->piece(substr($text, 0, strlen($text) - strlen($trimmed)), $style)['width'];
+        }
+
+        $this->beginInlineStyle($style);
+        $this->engine->setParagraphDirection($segment['rtl']);
+
+        try {
+            if ($isBare) {
+                $this->engine->writeTextAt($text, $style['font'], $style['size'], $x, $baselineY, $r, $g, $b);
+
+                return;
+            }
+
+            $this->engine->writeWrappedTextAt(
+                text:          $trimmed,
+                fontName:      $style['font'],
+                fontSize:      $style['size'],
+                x:             $x,
+                yTopLeft:      $this->engine->getPageHeight() - $baselineY - $style['size'],
+                // Composed to fit: wide enough never to be wrapped again.
+                maxWidth:      $segment['width'] + $style['size'],
+                r:             $r,
+                g:             $g,
+                b:             $b,
+                letterSpacing: $style['spacing'],
+            );
+        } finally {
+            $this->engine->setParagraphDirection(null);
+            $this->endInlineStyle();
+        }
+    }
+
+    /**
+     * A space justification may widen. Those inside an underlined, struck
+     * through, highlighted or linked text keep their width, or the
+     * decoration would show gaps.
+     *
+     * @param InlinePiece $piece
+     */
+    private function isStretchable(array $piece): bool
+    {
+        $style = $piece['style'];
+
+        return $piece['text'][0] === ' ' && ! $style['underline'] && ! $style['strikethrough']
+            && $style['highlight'] === null && $style['link'] === null;
+    }
+
+    /** Widest a space may get in a justified line, past which "rivers" show: the limit of the engine. */
+    private const JUSTIFY_MAX_STRETCH = 3.0;
+
+    /** Most the letters may be spaced to help, in em: the limit of the engine too. */
+    private const JUSTIFY_MAX_TRACKING = 0.10;
+
+    /**
+     * What each stretchable space and each character of a justified line
+     * gain, so that a paragraph looks the same whether it is made of one run
+     * (justified by the engine) or several. The characters only get what the
+     * spaces cannot take; a line that is still too short stays flush left.
+     *
+     * @param  InlineLine $line
+     * @return array{float, float}
+     */
+    private function justification(array $line, float $slack): array
+    {
+        $spaces = 0;
+        $glyphs = 0;
+        $size   = $line['size'];
+
+        foreach ($line['pieces'] as $piece) {
+            $spaces += $this->isStretchable($piece) ? 1 : 0;
+            $glyphs += $this->glyphCount($piece['text'], $piece['style']);
+            $size    = $piece['note'] === null ? min($size, $piece['style']['size']) : $size;
+        }
+
+        $stretch = $spaces > 0 ? min(self::JUSTIFY_MAX_STRETCH, $slack / $spaces) : 0.0;
+        $missing = $slack - $stretch * $spaces;
+
+        if ($missing < 0.001 || $glyphs < 2) {
+            return [$stretch, 0.0];
+        }
+
+        $tracking = min(self::JUSTIFY_MAX_TRACKING * $size, $missing / ($glyphs - 1));
+
+        return $tracking * ($glyphs - 1) + 0.5 >= $missing ? [$stretch, $tracking] : [0.0, 0.0];
+    }
+
+    /**
+     * Number of characters drawn for a text, i.e. of times the letter
+     * spacing applies: not all of them are (see
+     * {@see PdfEngine::measureTextWidth()}).
+     *
+     * @param InlineStyle $style
+     */
+    private function glyphCount(string $text, array $style): int
+    {
+        $width = fn (float $spacing): float => $this->engine->measureTextWidth($text, $style['font'], $style['size'], $spacing);
+
+        return $text === '' ? 0 : (int) round($width(1.0) - $width(0.0)) + 1;
+    }
+
+    /**
+     * What a line is drawn with, from left to right: neighbouring pieces of
+     * the same style make one segment, up to a space the justification
+     * widens (`gap`).
+     *
+     * The engine puts the characters of each text it writes in visual
+     * order. The order of the texts themselves is settled here when a line
+     * with right-to-left text takes several (UAX #9, rules N1, N2 and L2, a
+     * word at a time).
+     *
+     * @param  InlineLine $line
+     * @return list<InlineSegment>
+     */
+    private function visualSegments(array $line, float $stretch): array
+    {
+        $pieces     = $line['pieces'];
+        $isUniform  = $stretch <= 0.0;
+        $directions = [];
+
+        foreach ($pieces as $piece) {
+            $isUniform    = $isUniform && $piece['style'] === $pieces[0]['style'];
+            $directions[] = Bidi::paragraphDirection($piece['text']);
+        }
+
+        $reorders = ! $isUniform && in_array(true, $directions, true);
+        $levels   = $reorders ? $this->pieceLevels($line, $directions) : array_fill(0, count($pieces), 0);
+
+        /** @var list<InlineSegment> $segments */
+        $segments = [];
+        $previous = null;
+
+        foreach ($this->visualOrder($levels) as $i) {
+            $piece = $pieces[$i];
+            $isRtl = $levels[$i] % 2 === 1;
+            $gap   = $this->isStretchable($piece) ? $stretch : 0.0;
+            $last  = count($segments) - 1;
+
+            if ($previous !== null && $segments[$last]['gap'] <= 0.0
+                && $segments[$last]['style'] === $piece['style'] && $levels[$previous] === $levels[$i]) {
+                $segments[$last]['text'] = $isRtl
+                    ? $piece['text'] . $segments[$last]['text']
+                    : $segments[$last]['text'] . $piece['text'];
+                $segments[$last]['width'] += $piece['width'];
+                $segments[$last]['gap'] = $gap;
+            } else {
+                $segments[] = [
+                    'text'  => $piece['text'],
+                    'width' => $piece['width'],
+                    'style' => $piece['style'],
+                    'gap'   => $gap,
+                    'rtl'   => $reorders ? $isRtl : $line['rtl'],
+                ];
+            }
+
+            $previous = $i;
+        }
+
+        return $segments;
+    }
+
+    /**
+     * Embedding level of each piece of a line (UAX #9).
+     *
+     * @param  InlineLine       $line
+     * @param  list<bool|null>  $directions of the pieces, null for spaces, numbers and punctuation
+     * @return list<int>
+     */
+    private function pieceLevels(array $line, array $directions): array
+    {
+        $base   = $line['rtl'] ?? false;
+        $strong = $base;
+
+        foreach ($directions as $i => $direction) {
+            // A number goes with the text before it.
+            if ($direction === null && preg_match('/\d/', $line['pieces'][$i]['text']) === 1) {
+                $directions[$i] = $strong;
+            }
+
+            $strong = $direction ?? $strong;
+        }
+
+        // A space between two texts of the same direction belongs to them,
+        // otherwise to the paragraph.
+        $after  = $base;
+        $levels = [];
+
+        for ($i = count($directions) - 1; $i >= 0; $i--) {
+            $direction = $directions[$i];
+
+            if ($direction === null) {
+                $before = $base;
+
+                for ($j = $i - 1; $j >= 0; $j--) {
+                    if ($directions[$j] !== null) {
+                        $before = $directions[$j];
+
+                        break;
+                    }
+                }
+
+                $direction = $before === $after ? $before : $base;
+            } else {
+                $after = $direction;
+            }
+
+            array_unshift($levels, $direction ? 1 : ($base ? 2 : 0));
+        }
+
+        return $levels;
+    }
+
+    /**
+     * Rule L2: indexes of the pieces from left to right.
+     *
+     * @param  list<int> $levels
+     * @return list<int>
+     */
+    private function visualOrder(array $levels): array
+    {
+        $order = array_keys($levels);
+
+        for ($level = $levels === [] ? 0 : max($levels); $level > 0; $level--) {
+            $ordered = [];
+            $run     = [];
+
+            foreach ($order as $i) {
+                if ($levels[$i] >= $level) {
+                    array_unshift($run, $i);
+
+                    continue;
+                }
+
+                array_push($ordered, ...$run);
+                $ordered[] = $i;
+                $run = [];
+            }
+
+            array_push($ordered, ...$run);
+            $order = $ordered;
+        }
+
+        return $order;
+    }
+
+    /* =============================================================
+     | Page and column flow
+     |============================================================= */
+
+    /**
+     * Moves on to the next column or page unless the height fits above the
+     * bottom margin and the footnotes, the ones it brings included. At the
+     * top of a page it stays: the next one has no more room.
+     *
+     * @param list<InlineNote> $notes
+     */
+    private function makeRoom(float $height, array $notes = []): void
+    {
+        for ($i = $this->engine->getColumnCount(); $i > 0; $i--) {
+            $this->engine->setReservedBottom($this->footnoteReservation($notes));
+
+            if (! $this->engine->needsNewPage($height) || $this->isAtPageTop()) {
+                break;
+            }
+
+            $page = $this->engine->getCurrentPageNumber();
+            $this->engine->advanceColumnOrPage();
+
+            // The notes of text zones may have taken the room already.
+            if ($page !== $this->engine->getCurrentPageNumber() && $this->footnoteBands !== []) {
+                $i = $this->engine->getColumnCount() + 1;
+            }
+        }
+
+        $this->restoreFootnoteBand();
+    }
+
+    /**
+     * Opens a page for a block drawn across all the columns — or several,
+     * when the notes of text zones waiting for a page leave no room for it.
+     *
+     * @param list<InlineNote> $notes footnotes the block brings
+     */
+    private function openPageFor(float $height, array $notes = []): void
+    {
+        do {
+            $this->engine->newPage();
+        } while ($this->footnoteBands !== [] && $height > $this->fullWidthRoom($notes));
+    }
+
+    private function isAtPageTop(): bool
+    {
+        return ! isset($this->footnoteBands[$this->footnoteBandKey()])
+            && $this->engine->getCursorY() >= $this->engine->getPageHeight() - $this->engine->getTopMargin() - 0.01;
+    }
+
+    /**
+     * Height left on the page for a block drawn across all the columns.
+     *
+     * @param list<InlineNote> $notes footnotes the block brings
+     */
+    private function fullWidthRoom(array $notes = []): float
+    {
+        $reserved = max([$this->footnoteReservation($notes), ...array_column($this->footnoteBands, 'height')]);
+
+        return $this->engine->getCursorY() - $this->engine->getBottomMargin() - $reserved;
+    }
+
+    /**
+     * Height between the top and bottom margins.
+     */
+    private function bodyHeight(): float
+    {
+        return $this->engine->getPageHeight() - $this->engine->getTopMargin() - $this->engine->getBottomMargin();
+    }
+
+    /* =============================================================
+     | Footnotes
+     |============================================================= */
+
+    /**
+     * @param  InlineLine $line
+     * @return list<InlineNote>
+     */
+    private function notesOf(array $line): array
+    {
+        $notes = [];
+
+        foreach ($line['pieces'] as $piece) {
+            if ($piece['note'] !== null) {
+                $notes[] = $piece['note'];
+            }
+        }
+
+        return $notes;
+    }
+
+    private function footnoteBandKey(): string
+    {
+        return sprintf('%.2F', $this->engine->getColumnOriginX());
+    }
+
+    /**
+     * The engine keeps one reservation for the whole page, whichever column
+     * asked for it: put back the one of the current column.
+     */
+    private function restoreFootnoteBand(): void
+    {
+        $this->engine->setReservedBottom($this->footnoteBands[$this->footnoteBandKey()]['height'] ?? 0.0);
+    }
+
+    /**
+     * Height the notes of the current column take once others are added.
+     * Infinite when they would crowd the text out: the line that brings
+     * them belongs on the next page.
+     *
+     * @param list<InlineNote> $notes
+     */
+    private function footnoteReservation(array $notes): float
+    {
+        $band = $this->footnoteBands[$this->footnoteBandKey()] ?? null;
+
+        if ($notes === []) {
+            return $band['height'] ?? 0.0;
+        }
+
+        $height = $this->footnotesHeight([...($band['notes'] ?? []), ...$notes], $this->engine->getColumnWidth());
+        $limit  = $this->footnoteLimit();
+
+        return $height > $limit && $band !== null ? INF : min($height, $limit);
+    }
+
+    /**
+     * Part of the page notes may take, so that there is always room for the
+     * text they belong to.
+     */
+    private function footnoteLimit(): float
+    {
+        return $this->bodyHeight() * 0.8;
+    }
+
+    /**
+     * Prints notes at the bottom of the current column.
+     *
+     * @param list<InlineNote> $notes
+     */
+    private function addFootnotes(array $notes): void
+    {
+        if ($notes === []) {
+            return;
+        }
+
+        $key   = $this->footnoteBandKey();
+        $width = $this->engine->getColumnWidth();
+        $notes = [...($this->footnoteBands[$key]['notes'] ?? []), ...$notes];
+
+        $this->footnoteBands[$key] = [
+            'x'      => $this->engine->getColumnOriginX(),
+            'width'  => $width,
+            'height' => min($this->footnotesHeight($notes, $width), $this->footnoteLimit()),
+            'notes'  => $notes,
+        ];
+        $this->restoreFootnoteBand();
+    }
+
+    /**
+     * Prints the notes of a text zone like {@see addFootnotes()}, unless the
+     * text above the cursor is in their way.
+     *
+     * @param list<InlineNote> $notes
+     */
+    private function addZoneFootnotes(array $notes): void
+    {
+        $room = $this->engine->getCursorY() - $this->engine->getBottomMargin();
+
+        // One by one: together, two long notes would be cut to what a page
+        // may hold of them.
+        foreach ($notes as $note) {
+            if ($this->postponedNotes !== [] || $this->footnoteReservation([$note]) > $room + 0.01) {
+                $this->postponedNotes[] = $note;
+            } else {
+                $this->addFootnotes([$note]);
+            }
+        }
+    }
+
+    private const FOOTNOTE_FONT = 'Helvetica';
+    private const FOOTNOTE_SIZE = 9.0;
+    private const FOOTNOTE_LINE_SPACING = 1.1;
+
+    /**
+     * Separator + gap + the lines of each note.
+     *
+     * @param list<InlineNote> $notes
+     */
+    private function footnotesHeight(array $notes, float $width): float
+    {
+        $height = 18.0;
+
+        foreach ($notes as $note) {
+            $lines = $this->engine->wrapText($this->footnoteText($note), self::FOOTNOTE_FONT, self::FOOTNOTE_SIZE, $width);
+            $height += 12.0 + (count($lines) - 1) * self::FOOTNOTE_SIZE * self::FOOTNOTE_LINE_SPACING;
+        }
+
+        return $height;
+    }
+
+    /**
+     * @param InlineNote $note
+     */
+    private function footnoteText(array $note): string
+    {
+        return sprintf('[%d] %s', $note['num'], preg_replace('/\s+/', ' ', trim($note['text'])) ?? $note['text']);
     }
 
     /**
@@ -823,48 +1895,43 @@ class PdfRenderer extends AbstractRenderer
      */
     private function paintPageFootnotes(): void
     {
-        $page = $this->engine->getCurrentPageNumber();
-        $notes = $this->pageFootnotes[$page] ?? [];
-        if ($notes === []) {
-            return;
-        }
-
-        $fontName = 'Helvetica';
-        $fontSize = 9.0;
-        $lineSpacing = 1.1;
-        $lineHeight = $fontSize * $lineSpacing;
-        $left = $this->engine->getLeftMargin();
-        $width = $this->engine->getContentWidth();
-        $bandHeight = $this->estimatePageFootnotesHeight($page);
         $bottom = $this->engine->getBottomMargin();
-        $separatorY = $bottom + $bandHeight;
-        $cursorY = $separatorY - 10.0;
 
-        $this->engine->drawLine($left, $separatorY, min($left + 120.0, $left + $width), $separatorY, 0.5);
+        foreach ($this->footnoteBands as $band) {
+            $separatorY = $bottom + $band['height'];
+            $cursorY    = $separatorY - 10.0;
 
-        foreach ($notes as $note) {
-            $text = sprintf('[%d] %s', $note['num'], $note['text']);
-            $yTop = $this->engine->getPageHeight() - $cursorY;
-            $this->engine->writeWrappedTextAt(
-                text: $text,
-                fontName: $fontName,
-                fontSize: $fontSize,
-                x: $left,
-                yTopLeft: $yTop,
-                maxWidth: $width,
-                r: 0.2,
-                g: 0.2,
-                b: 0.2,
-                lineSpacing: $lineSpacing,
-                maxHeight: max($lineHeight, $cursorY - $bottom),
+            $this->engine->drawColoredLine(
+                $band['x'],
+                $separatorY,
+                $band['x'] + min(120.0, $band['width']),
+                $separatorY,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
             );
-            $cursorY -= $lineHeight * max(1, (int) ceil(strlen($text) / 90));
-            if ($cursorY < $bottom + $lineHeight) {
-                break;
+
+            foreach ($band['notes'] as $note) {
+                $drawn = $this->engine->writeWrappedTextAt(
+                    text: $this->footnoteText($note),
+                    fontName: self::FOOTNOTE_FONT,
+                    fontSize: self::FOOTNOTE_SIZE,
+                    x: $band['x'],
+                    yTopLeft: $this->engine->getPageHeight() - $cursorY,
+                    maxWidth: $band['width'],
+                    r: 0.2,
+                    g: 0.2,
+                    b: 0.2,
+                    lineSpacing: self::FOOTNOTE_LINE_SPACING,
+                    maxHeight: $cursorY - $bottom,
+                    ellipsis: true,
+                );
+                $cursorY -= $drawn['consumed'];
             }
         }
 
-        unset($this->pageFootnotes[$page]);
+        $this->footnoteBands = [];
         $this->engine->setReservedBottom(0.0);
     }
 
@@ -899,23 +1966,28 @@ class PdfRenderer extends AbstractRenderer
         }
     }
 
+    /**
+     * The lines after the first are aligned with the text, not with the
+     * marker. No gap separates an item from the one above, so that a bigger
+     * font needs room for its ascenders as well as for the descenders there.
+     */
     private function writeListItemLine(ListItem $item, string $marker, DocumentInterface $document, float $indent): void
     {
         $style = $document->getDefaultTextStyle();
-        $fontName = $this->resolveFontName($style);
-        $fontSize = $style->getFontSize();
-        [$r, $g, $b] = $style->getColorRgb();
+        $markerWidth = $this->engine->measureTextWidth($marker, $this->resolveFontName($style), $style->getFontSize());
+        $textIndent  = $this->capIndent($indent + $markerWidth);
 
-        $this->engine->writeWrappedText(
-            text: $marker . $item->getPlainText(),
-            fontName: $fontName,
-            fontSize: $fontSize,
-            r: $r,
-            g: $g,
-            b: $b,
-            lineSpacing: 1.15,
-            x: $this->engine->getLeftMargin() + $indent,
+        $lineHeight = $this->writeInline(
+            [new TextRun($marker, $style), ...array_values($item->getRuns())],
+            $document,
+            1.15,
+            $textIndent,
+            'left',
+            -min($markerWidth, $textIndent),
+            0.0,
         );
+
+        $this->lastBlockLineHeight = $lineHeight - $this->lastLineDescent;
     }
 
     /* =============================================================
@@ -942,18 +2014,26 @@ class PdfRenderer extends AbstractRenderer
 
     private function writeQuotedParagraph(Paragraph $paragraph, DocumentInterface $document, float $indent): void
     {
-        $align = $paragraph->getStyle()?->getAlignment()->value ?? 'left';
+        $runs = [];
 
         foreach ($paragraph->getRuns() as $run) {
             $style = $run->getStyle() ?? $document->getDefaultTextStyle();
-            $quoteStyle = TextStyle::make()
-                ->setFontFamily($style->getFontFamily())
-                ->setFontSize($style->getFontSize())
-                ->setItalic(true)
-                ->setColor('#4B5563');
+            $runs[] = $this->restyle($run, (clone $style)->setItalic(true)->setColor('#4B5563'));
+        }
 
-            $styled = new TextRun($run->getText(), $quoteStyle, $run->getLink());
-            $this->writeTextRun($styled, $document, 1.15, $indent, $align);
+        $this->openHeadingParagraph($paragraph, $document->getDefaultTextStyle()->getFontSize() * 1.15, $runs);
+        $lineHeight = $this->writeInline(
+            $runs,
+            $document,
+            1.15,
+            $indent,
+            $paragraph->getStyle()?->getAlignment()->value ?? 'left',
+            0.0,
+            0.0,
+        );
+
+        if ($runs !== []) {
+            $this->lastBlockLineHeight = $lineHeight - $this->lastLineDescent;
         }
     }
 
@@ -963,8 +2043,10 @@ class PdfRenderer extends AbstractRenderer
 
     private function writeCodeBlock(CodeBlock $code, DocumentInterface $document, float $indent): void
     {
-        $style = $document->getDefaultTextStyle();
-        $fontSize = max(9.0, $style->getFontSize() - 1);
+        $style = TextStyle::make()
+            ->setFontFamily('Courier')
+            ->setFontSize(max(9.0, $document->getDefaultTextStyle()->getFontSize() - 1))
+            ->setColor('#26292E');
 
         $this->engine->moveCursorY(-4.0);
 
@@ -975,16 +2057,7 @@ class PdfRenderer extends AbstractRenderer
         }
 
         foreach ($lines as $line) {
-            $this->engine->writeWrappedText(
-                text: $line,
-                fontName: 'Courier',
-                fontSize: $fontSize,
-                r: 0.15,
-                g: 0.16,
-                b: 0.18,
-                lineSpacing: 1.2,
-                x: $this->engine->getLeftMargin() + $indent,
-            );
+            $this->writeInline([new TextRun($line, $style)], $document, 1.2, $indent);
         }
 
         $this->engine->moveCursorY(-4.0);
@@ -994,270 +2067,734 @@ class PdfRenderer extends AbstractRenderer
      | Tables
      |============================================================= */
 
+    private const TABLE_GAP = 8.0;
+    private const CELL_LINE_SPACING = 1.15;
+    private const CELL_IMAGE_GAP = 4.0;
+    private const CELL_IMAGE_MAX_HEIGHT = 80.0;
+
+    /** Same limit as browsers. */
+    private const MAX_COLSPAN = 1000;
+
     private function writeTable(Table $table, DocumentInterface $document): void
     {
-        $tableStyle   = $table->getStyle();
-        $contentWidth = $this->engine->getContentWidth();
-        $colCount     = $table->getColumnCount();
+        $rows = array_values($table->getRows());
+        $grid = $this->tableGrid($rows);
 
-        if ($colCount === 0) {
+        if ($grid['columns'] === []) {
             return;
         }
 
-        $this->engine->moveCursorY(-8.0);
+        $this->engine->closeColumns();
+        $this->engine->moveCursorY(-self::TABLE_GAP);
 
-        $colWidths = $table->getColumnWidths();
+        $widths     = $this->tableColumnWidths($table->getColumnWidths(), $grid['columns'], $grid['reach']);
+        $tableStyle = $table->getStyle();
+        $padding    = $tableStyle?->getCellPadding() ?? 4.0;
 
-        if (empty($colWidths)) {
-            $equalWidth = $contentWidth / $colCount;
-            $colWidths = array_fill(0, $colCount, $equalWidth);
-        } else {
-            $total = array_sum($colWidths);
-            $colWidths = array_map(fn (float $w) => ($w / $total) * $contentWidth, $colWidths);
-        }
+        $look = [
+            'padding'     => $padding,
+            'borderWidth' => $tableStyle?->getBorderWidth() ?? 0.5,
+            'borderColor' => $this->fillColor($tableStyle?->getBorderColor() ?? '#000000'),
+            'headerBg'    => $this->fillColor($tableStyle?->getHeaderBg() ?? '#f3f4f6'),
+            'minHeight'   => $document->getDefaultTextStyle()->getFontSize() * self::CELL_LINE_SPACING + $padding * 2,
+        ];
 
-        $cellPadding  = $tableStyle?->getCellPadding() ?? 4.0;
-        $borderWidth  = $tableStyle?->getBorderWidth() ?? 0.5;
-        $borderColor  = $tableStyle?->getBorderColor() ?? '#000000';
-        $headerBg     = $tableStyle?->getHeaderBg() ?? '#f3f4f6';
+        $startX  = $this->engine->getLeftMargin();
+        $group   = [];
+        $height  = 0.0;
+        $covered = [];
+        $until   = 0;
 
-        $defaultStyle  = $document->getDefaultTextStyle();
-        $fontSize      = $defaultStyle->getFontSize();
-        $baseRowHeight = $fontSize * 1.15 + ($cellPadding * 2);
-        $startX        = $this->engine->getLeftMargin();
+        foreach ($this->placeRows($rows, $grid) as $r => $slots) {
+            $isHeader = $rows[$r]->isHeader();
+            $boxes    = [];
 
-        foreach ($table->getRows() as $row) {
-            $cells = $row->getCells();
+            foreach ($slots as $slot) {
+                $x     = $startX + array_sum(array_slice($widths, 0, $slot['from']));
+                $width = (float) array_sum(array_slice($widths, $slot['from'], $slot['to'] - $slot['from']));
 
-            // Cell images make the row taller: fit each image to the
-            // cell's inner width, cap its height, stack below the text.
-            $rowImages = [];
-            $rowHeight = $baseRowHeight;
+                $boxes[] = $slot['cell'] === null
+                    ? $this->tableBox($x, $width)
+                    : $this->tableBox($x, $width, $this->layOutCell($slot['cell'], max(1.0, $width - 2 * $padding), $isHeader, $document), $slot['rows']);
+                $until = max($until, $r + $slot['rows']);
+            }
 
-            foreach ($cells as $i => $cell) {
-                $cw = $colWidths[$i] ?? $colWidths[0];
-                $images = $this->cellImagesForPdf($cell, $cw - 2 * $cellPadding);
-                if ($images === []) {
+            $group[] = ['boxes' => $boxes, 'header' => $isHeader];
+
+            // Rows tied together by a rowspan are placed as a whole…
+            if ($r + 1 < $until && $covered === []) {
+                $height += $this->tableRowHeights([['boxes' => $boxes, 'header' => $isHeader]], $look)[0];
+
+                // … as long as a page can hold them: a rowspan may run down
+                // a table of any length.
+                if ($height <= $this->bodyHeight()) {
                     continue;
                 }
-                $rowImages[$i] = $images;
-
-                $stackHeight = array_sum(array_column($images, 'h')) + 4.0 * count($images);
-                $hasText = $this->cellTextForPdf($cell) !== '';
-                $needed = ($hasText ? $baseRowHeight : $cellPadding * 2) + $stackHeight;
-                $rowHeight = max($rowHeight, $needed);
             }
 
-            if ($this->engine->needsNewPage($rowHeight)) {
-                $this->engine->newPage();
+            if ($covered === [] && $r + 1 >= $until) {
+                $this->writeTableRows($group, $look);
+            } else {
+                $covered = $this->writeTallRowGroup($group, $look, $covered);
             }
 
-            $startY  = $this->engine->getCursorY();
-            $fillBg  = $row->isHeader() ? $headerBg : null;
-
-            $x = $startX;
-            foreach ($colWidths as $cw) {
-                $this->engine->drawRect($x, $startY - $rowHeight, $cw, $rowHeight, $fillBg, $borderColor, $borderWidth);
-                $x += $cw;
-            }
-
-            $x = $startX;
-
-            foreach ($cells as $i => $cell) {
-                $cw   = $colWidths[$i] ?? $colWidths[0];
-
-                $text = $this->cellTextForPdf($cell);
-                $cellStyle = $this->cellStyleForPdf($cell, $defaultStyle);
-
-                $cellSize  = $cellStyle->getFontSize() > 0 ? $cellStyle->getFontSize() : $fontSize;
-                $fontName  = $this->resolveFontName($cellStyle);
-
-                if ($row->isHeader() && ! str_contains($fontName, 'Bold')) {
-                    $fontName = str_replace(
-                        ['Helvetica', 'Times-Roman', 'Courier'],
-                        ['Helvetica-Bold', 'Times-Bold', 'Courier-Bold'],
-                        $fontName,
-                    );
-                }
-
-                [$cr, $cg, $cb] = $cellStyle->getColorRgb();
-
-                $textX = $x + $cellPadding;
-                $textY = $startY - $cellPadding - $cellSize;
-
-                $lines = $text !== ''
-                    ? $this->engine->wrapText($text, $fontName, $cellSize, $cw - ($cellPadding * 2))
-                    : [];
-
-                foreach ($lines as $li => $line) {
-                    $yPos = $textY - ($li * $cellSize * 1.15);
-                    $this->engine->writeTextAt($line, $fontName, $cellSize, $textX, $yPos, $cr, $cg, $cb);
-                }
-
-                if (isset($rowImages[$i])) {
-                    $imgY = $startY - $cellPadding - ($text !== '' ? $baseRowHeight - $cellPadding : 0.0);
-                    foreach ($rowImages[$i] as $img) {
-                        $this->engine->drawImage($img['src'], $x + $cellPadding, $imgY - $img['h'], $img['w'], $img['h']);
-                        $imgY -= $img['h'] + 4.0;
-                        if ($img['tmp'] !== null) {
-                            @unlink($img['tmp']);
-                        }
-                    }
-                }
-
-                $x += $cw;
-            }
-
-            $this->engine->moveCursorY(-$rowHeight);
+            $group  = [];
+            $height = 0.0;
         }
 
         $this->engine->moveCursorY(-12);
+        $this->engine->closeColumns();
     }
 
     /**
-     * Resolves the drawable images of a cell: source path (embedded
-     * data is materialised to a temp file the caller unlinks), scaled
-     * to fit the cell's inner width, height capped at 80pt.
+     * The columns of a table, colspans and rowspans taken into account. Only
+     * the columns a cell starts in count: those a `colspan="100"` adds past
+     * the others would squeeze them for nothing.
      *
-     * @return list<array{src: string, w: float, h: float, tmp: ?string}>
+     * @param  list<TableRow> $rows
+     * @return TableGrid `columns` maps the columns the slots of {@see placeRows()} refer to to those
+     *         of the source, `reach` counts the latter
      */
-    private function cellImagesForPdf(\Paperdoc\Document\TableCell $cell, float $maxWidth): array
+    private function tableGrid(array $rows): array
     {
-        $result = [];
+        $grid     = ['columns' => [], 'reach' => 0] + $this->tableShape($rows);
+        $starts   = [];
+        $spanning = [];
 
-        foreach ($cell->getElements() as $el) {
-            if (! $el instanceof Image) {
-                continue;
+        foreach ($rows as $r => $row) {
+            foreach ($this->placeCells($row, $r, count($rows), $spanning, $grid) as $slot) {
+                $starts[$slot['from']] = $slot['from'];
+                $grid['reach']         = max($grid['reach'], $slot['to']);
             }
-
-            $tmpPath = null;
-            $src = $this->resolveImagePath($el, $tmpPath);
-            if ($src === null || $maxWidth <= 1.0) {
-                continue;
-            }
-
-            $info = @getimagesize($src);
-            $natW = (float) max(1, $el->getWidth() ?: ($info[0] ?? 100));
-            $natH = (float) max(1, $el->getHeight() ?: ($info[1] ?? 75));
-
-            $w = min($natW, $maxWidth);
-            $h = $natH * ($w / $natW);
-            if ($h > 80.0) {
-                $w *= 80.0 / $h;
-                $h = 80.0;
-            }
-
-            $result[] = ['src' => $src, 'w' => $w, 'h' => $h, 'tmp' => $tmpPath];
         }
 
-        return $result;
+        sort($starts);
+
+        return ['columns' => $starts] + $grid;
     }
 
     /**
-     * Flatten a cell's elements into a single line of text suitable for
-     * the (single-font) PDF table renderer. Honours every block element
-     * supported by the model so nothing is silently dropped.
+     * How the rows count their cells: number of columns of the widest one,
+     * and whether each cell stands for one column whatever its colspan.
+     *
+     * The latter is how Paperdoc 1.1.5 read a PPTX — an empty cell for every
+     * column a merged one covers — and how the documents it saved describe
+     * it. It shows when rows have the same number of cells in spite of their
+     * colspans, and each colspan is followed by the empty cells it covers.
+     *
+     * @param  list<TableRow> $rows
+     * @return array{widest: int, isIndexed: bool}
      */
-    private function cellTextForPdf(\Paperdoc\Document\TableCell $cell): string
+    private function tableShape(array $rows): array
     {
-        $parts = [];
+        $widest    = 0;
+        $counts    = [];
+        $isIndexed = true;
 
-        foreach ($cell->getElements() as $el) {
-            if ($el instanceof Paragraph || $el instanceof Heading) {
-                $parts[] = $el->getPlainText();
-                continue;
+        foreach ($rows as $row) {
+            $width   = 0;
+            $covered = 0;
+
+            foreach ($row->getCells() as $cell) {
+                $colspan   = $this->colspanOf($cell);
+                $width    += $colspan;
+                $isIndexed = $isIndexed && ($covered <= 0 || ($colspan === 1 && $this->isBlankCell($cell)));
+                $covered   = max($covered - 1, $colspan - 1);
             }
 
-            if ($el instanceof CodeBlock) {
-                $parts[] = $el->getCode();
-                continue;
-            }
+            $isIndexed = $isIndexed && $covered <= 0;
+            $widest    = max($widest, $width);
 
-            if ($el instanceof ListBlock) {
-                $i = $el->getStart();
-                foreach ($el->getItems() as $item) {
-                    $parts[] = $el->isOrdered()
-                        ? sprintf('%d. %s', $i++, $item->getPlainText())
-                        : sprintf('• %s', $item->getPlainText());
-                }
-                continue;
-            }
-
-            if ($el instanceof Blockquote) {
-                foreach ($el->getElements() as $inner) {
-                    if ($inner instanceof Paragraph || $inner instanceof Heading) {
-                        $parts[] = $inner->getPlainText();
-                    }
-                }
-                continue;
-            }
-
-            if ($el instanceof Image) {
-                $tmpPath = null;
-                $src = $this->resolveImagePath($el, $tmpPath);
-
-                if ($tmpPath !== null) {
-                    @unlink($tmpPath);
-                }
-
-                if ($src === null && $el->getAlt() !== '') {
-                    $parts[] = $el->getAlt();
-                }
-
-                continue;
-            }
-
-            // Bookmarks have no visible representation; PageBreak inside
-            // a cell is meaningless.
+            $counts[count($row->getCells())] = true;
         }
 
-        $text = implode(' ', array_filter($parts, fn (string $s) => $s !== ''));
+        $isIndexed = $isIndexed && count($counts) === 1 && $widest > array_key_first($counts);
 
-        // PDF text engine renders single-line strings — collapse any
-        // newlines that bubbled up from code blocks or quotes.
-        return preg_replace('/\s*\n+\s*/', ' ', $text) ?? $text;
+        return ['widest' => $isIndexed ? (int) array_key_first($counts) : $widest, 'isIndexed' => $isIndexed];
+    }
+
+    private function colspanOf(TableCell $cell): int
+    {
+        return max(1, min(self::MAX_COLSPAN, $cell->getColspan()));
+    }
+
+    private function isBlankCell(TableCell $cell): bool
+    {
+        foreach ($cell->getElements() as $element) {
+            if (! $element instanceof Paragraph || trim($element->getPlainText()) !== '') {
+                return false;
+            }
+
+            foreach ($element->getRuns() as $run) {
+                if ($run->getFootnote() !== null) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**
-     * Pick a representative TextStyle for a cell. When every run inside
-     * the cell shares the same style (or there is exactly one run), we
-     * use it; otherwise we fall back to the document default. This
-     * preserves bold/italic/color/font-size for the common case where a
-     * cell carries a single visual treatment.
+     * The slots of each row, one row at a time: a table may be too long to
+     * be held twice in memory.
+     *
+     * @param  list<TableRow> $rows
+     * @param  TableGrid      $grid
+     * @return \Generator<int, list<TableSlot>>
      */
-    private function cellStyleForPdf(\Paperdoc\Document\TableCell $cell, TextStyle $default): TextStyle
+    private function placeRows(array $rows, array $grid): \Generator
     {
-        $candidate = null;
+        $starts   = $grid['columns'];
+        $index    = array_flip($starts);
+        $busy     = [];
+        $spanning = [];
 
-        foreach ($cell->getElements() as $el) {
-            if (! $el instanceof Paragraph) {
-                continue;
+        foreach ($rows as $r => $row) {
+            $line = [];
+
+            foreach ($this->placeCells($row, $r, count($rows), $spanning, $grid) as $slot) {
+                $from = $index[$slot['from']];
+                $to   = $from + 1;
+
+                while (isset($starts[$to]) && $starts[$to] < $slot['to']) {
+                    $to++;
+                }
+
+                for ($i = $from; $i < $to; $i++) {
+                    $busy[$i] = $r + $slot['rows'];
+                }
+
+                $line[] = ['cell' => $slot['cell'], 'from' => $from, 'to' => $to, 'rows' => $slot['rows']];
             }
-            foreach ($el->getRuns() as $run) {
-                $style = $run->getStyle();
-                if ($style === null) {
+
+            // A row with fewer cells than the others is completed with
+            // empty boxes.
+            foreach (array_keys($starts) as $i) {
+                if (($busy[$i] ?? 0) <= $r) {
+                    $line[] = ['cell' => null, 'from' => $i, 'to' => $i + 1, 'rows' => 1];
+                }
+            }
+
+            yield $r => $line;
+        }
+    }
+
+    /**
+     * The source columns each cell of a row takes, beside the cells that
+     * span down from the rows above.
+     *
+     * @param  list<TableSpan> $spanning those cells; the ones of this row are added
+     * @param  TableGrid       $grid
+     * @return list<TableSlot>
+     */
+    private function placeCells(TableRow $row, int $r, int $rowCount, array &$spanning, array $grid): array
+    {
+        if ($spanning !== []) {
+            $spanning = array_values(array_filter($spanning, static fn (array $slot): bool => $slot['until'] > $r));
+            usort($spanning, static fn (array $a, array $b): int => $a['from'] <=> $b['from']);
+        }
+
+        $slots  = [];
+        $opened = [];
+        $column = 0;
+
+        foreach ($this->ownCells($row, $spanning, $grid) as [$cell, $position]) {
+            $column = max($column, $position);
+            $to     = null;
+
+            foreach ($spanning as $above) {
+                if ($column < $above['from']) {
+                    $to = $above['from'];
+
+                    break;
+                }
+
+                $column = max($column, $above['to']);
+            }
+
+            $to      = min($to ?? PHP_INT_MAX, $column + $this->colspanOf($cell));
+            $slot    = ['cell' => $cell, 'from' => $column, 'to' => $to, 'rows' => max(1, min($rowCount - $r, $cell->getRowspan()))];
+            $slots[] = $slot;
+
+            if ($slot['rows'] > 1) {
+                $opened[] = ['from' => $column, 'to' => $to, 'until' => $r + $slot['rows']];
+            }
+
+            $column = $to;
+        }
+
+        array_push($spanning, ...$opened);
+
+        return $slots;
+    }
+
+    /**
+     * The cells of a row, each with the first column it may take, without
+     * the empty ones that stand where a merged cell already is.
+     *
+     * A row has no such cells in HTML, but Paperdoc 1.1.5 kept those of DOCX
+     * and PPTX, and the documents it saved still hold them. They show in a
+     * row that would be wider than any other once the cells spanning down
+     * from above are added: its cells count those columns already.
+     *
+     * @param  list<TableSpan> $spanning
+     * @param  TableGrid       $grid
+     * @return list<array{TableCell, int}>
+     */
+    private function ownCells(TableRow $row, array $spanning, array $grid): array
+    {
+        $all = array_map(static fn (TableCell $cell): array => [$cell, 0], array_values($row->getCells()));
+
+        if ($spanning === [] && ! $grid['isIndexed']) {
+            return $all;
+        }
+
+        $own     = [];
+        $column  = 0;
+        $beside  = 0;
+        $isBlank = true;
+
+        foreach ($row->getCells() as $cell) {
+            $colspan   = $this->colspanOf($cell);
+            $isCovered = $grid['isIndexed'] && $column < $beside;
+
+            foreach ($spanning as $above) {
+                $isCovered = $isCovered || ($column >= $above['from'] && $column < $above['to']);
+            }
+
+            if ($isCovered) {
+                $isBlank = $isBlank && $this->isBlankCell($cell);
+            } else {
+                $own[] = [$cell, $column];
+            }
+
+            $beside  = max($beside, $column + $colspan);
+            $column += $grid['isIndexed'] ? 1 : $colspan;
+        }
+
+        $above     = array_sum(array_map(static fn (array $span): int => $span['to'] - $span['from'], $spanning));
+        $countsAll = $grid['isIndexed'] || $column + $above > $grid['widest'];
+
+        return $countsAll && $isBlank && count($own) < count($all) ? $own : $all;
+    }
+
+    /**
+     * Widths of the columns, filling the content width. A width that is
+     * missing or unusable counts as the average of the others; those given
+     * for columns the table does not have are ignored.
+     *
+     * @param  array<int|float> $given   relative widths, one per column of the source
+     * @param  list<int>        $columns see {@see tableGrid()}
+     * @return list<float>
+     */
+    private function tableColumnWidths(array $given, array $columns, int $reach): array
+    {
+        $contentWidth = $this->engine->getContentWidth();
+        $given = array_slice(array_values($given), 0, $reach);
+        $known = array_filter($given, static fn (int|float $width): bool => $width > 0 && is_finite($width));
+
+        if ($known === []) {
+            return array_fill(0, count($columns), $contentWidth / count($columns));
+        }
+
+        $average = array_sum($known) / count($known);
+        $widths  = [];
+
+        foreach ($columns as $i => $from) {
+            $to    = $columns[$i + 1] ?? max($from + 1, count($given));
+            $width = 0.0;
+
+            for ($column = $from; $column < min($to, count($given)); $column++) {
+                $width += $known[$column] ?? $average;
+            }
+
+            $widths[] = $width + max(0, $to - max($from, count($given))) * $average;
+        }
+
+        $total = array_sum($widths);
+
+        return array_map(static fn (float $width): float => ($width / $total) * $contentWidth, $widths);
+    }
+
+    /**
+     * Content of a cell fitted to its inner width: one paragraph per block,
+     * then the images. Images are scaled down to the width and to 80pt of
+     * height; the alternative text stands for one that cannot be shown.
+     *
+     * @return CellContent
+     */
+    private function layOutCell(TableCell $cell, float $width, bool $isHeader, DocumentInterface $document): array
+    {
+        $lines  = [];
+        $images = [];
+
+        foreach ($this->flattenBlocks($cell->getElements()) as $element) {
+            $runs = [];
+
+            if ($element instanceof Paragraph) {
+                $runs = array_values($element->getRuns());
+            } elseif ($element instanceof Image) {
+                $image = $this->fitCellImage($element, $width);
+
+                if ($image !== null) {
+                    $images[] = $image;
+
                     continue;
                 }
-                if ($candidate === null) {
-                    $candidate = $style;
-                    continue;
-                }
-                if (! $this->stylesEquivalent($candidate, $style)) {
-                    return $default;
+
+                $runs = [new TextRun($element->getAlt())];
+            }
+
+            if ($isHeader) {
+                $runs = array_map(
+                    fn (TextRun $run): TextRun => $this->restyle(
+                        $run,
+                        (clone ($run->getStyle() ?? $document->getDefaultTextStyle()))->setBold(),
+                    ),
+                    $runs,
+                );
+            }
+
+            $isEmpty = array_filter(
+                $runs,
+                static fn (TextRun $run): bool => $run->getText() !== '' || $run->getFootnote() !== null,
+            ) === [];
+
+            if (! $isEmpty) {
+                foreach ($this->composeLines($runs, $document, $width) as $line) {
+                    // All the lines are held until the height of the row is
+                    // known: keep what is drawn, not each word.
+                    $lines[] = [
+                        'segments' => $this->visualSegments($line, 0.0),
+                        'size'     => $line['size'],
+                        'notes'    => $this->notesOf($line),
+                    ];
                 }
             }
         }
 
-        return $candidate ?? $default;
+        return ['lines' => $lines, 'images' => $images];
     }
 
-    private function stylesEquivalent(TextStyle $a, TextStyle $b): bool
+    /**
+     * @return CellImage|null null when there is nothing to draw
+     */
+    private function fitCellImage(Image $image, float $maxWidth): ?array
     {
-        return $a->isBold() === $b->isBold()
-            && $a->isItalic() === $b->isItalic()
-            && $a->getColor() === $b->getColor()
-            && $a->getFontFamily() === $b->getFontFamily()
-            && abs($a->getFontSize() - $b->getFontSize()) < 0.001;
+        $bytes = $this->imageBytes($image);
+        $size  = $bytes !== null ? $this->imageSize($image, $bytes) : null;
+
+        if ($bytes === null || $size === null || $maxWidth <= 1.0) {
+            return null;
+        }
+
+        $scale = min(1.0, $maxWidth / $size[0], self::CELL_IMAGE_MAX_HEIGHT / $size[1]);
+
+        return [
+            'bytes'  => $bytes,
+            'alt'    => $image->getAlt(),
+            'width'  => $size[0] * $scale,
+            'height' => $size[1] * $scale,
+        ];
+    }
+
+    /**
+     * Draws rows that must stay together: a single one, or several tied by
+     * a rowspan. What is taller than a page is cut.
+     *
+     * @param non-empty-list<TableLine> $rows
+     * @param TableLook                 $look
+     */
+    private function writeTableRows(array $rows, array $look): void
+    {
+        $heights = $this->tableRowHeights($rows, $look);
+        $height  = array_sum($heights);
+        $notes   = $this->notesOfBoxes(array_merge(...array_column($rows, 'boxes')));
+
+        if ($height > $this->fullWidthRoom($notes)) {
+            $notesHeight = $notes !== [] ? $this->footnotesHeight($notes, $this->engine->getColumnWidth()) : 0.0;
+
+            if ($height > $this->bodyHeight() - min($notesHeight, $this->footnoteLimit()) || $this->isFreshForTable()) {
+                count($rows) > 1
+                    ? $this->writeTallRowGroup($rows, $look)
+                    : $this->writeTallRow($rows[0], $look);
+
+                return;
+            }
+
+            $this->openPageFor($height, $notes);
+        }
+
+        $this->addFootnotes($notes);
+        $y = $this->engine->getCursorY();
+
+        foreach ($rows as $r => $row) {
+            foreach ($row['boxes'] as $box) {
+                $this->drawTableBox($box, $y, (float) array_sum(array_slice($heights, $r, $box['rows'])), $row['header'], $look);
+            }
+
+            $y -= $heights[$r];
+        }
+
+        $this->engine->moveCursorY(-$height);
+    }
+
+    /**
+     * Whether there is nothing above the table on the page: the next one
+     * would have no more room, and this one would stay blank.
+     */
+    private function isFreshForTable(): bool
+    {
+        return $this->fullWidthRoom() >= $this->bodyHeight() - self::TABLE_GAP - 0.01;
+    }
+
+    /**
+     * Rows tied by a rowspan that do not fit on one page: the spanning cell
+     * keeps its content in its first row and leaves its column empty below.
+     *
+     * @param  non-empty-list<TableLine> $rows
+     * @param  TableLook                 $look
+     * @param  list<TableBox>            $covered columns left empty by the rows above, for `rows` rows
+     * @return list<TableBox> those left empty below
+     */
+    private function writeTallRowGroup(array $rows, array $look, array $covered = []): array
+    {
+        foreach ($rows as $row) {
+            $boxes = [];
+            $below = [];
+
+            foreach ($covered as $box) {
+                $boxes[] = ['rows' => 1] + $box;
+                $below[] = ['rows' => $box['rows'] - 1] + $box;
+            }
+
+            foreach ($row['boxes'] as $box) {
+                $boxes[] = ['rows' => 1] + $box;
+                $below[] = $this->tableBox($box['x'], $box['width'], rows: $box['rows'] - 1);
+            }
+
+            $covered = array_values(array_filter($below, static fn (array $box): bool => $box['rows'] > 0));
+            $this->writeTableRows([['boxes' => $boxes, 'header' => $row['header']]], $look);
+        }
+
+        return $covered;
+    }
+
+    /**
+     * @param  CellContent $content
+     * @return TableBox
+     */
+    private function tableBox(float $x, float $width, array $content = ['lines' => [], 'images' => []], int $rows = 1): array
+    {
+        return ['x' => $x, 'width' => $width, 'rows' => $rows, 'content' => $content];
+    }
+
+    /**
+     * A row taller than a page goes on from page to page.
+     *
+     * @param TableLine $row
+     * @param TableLook $look
+     */
+    private function writeTallRow(array $row, array $look): void
+    {
+        $done    = array_fill(0, count($row['boxes']), ['lines' => 0, 'images' => 0]);
+        $isFirst = true;
+
+        do {
+            $here = $this->cutBoxes($row['boxes'], $done, $this->fullWidthRoom() - 2 * $look['padding']);
+            $room = $this->fullWidthRoom($this->notesOfBoxes($here));
+
+            if (! $isFirst || $room < $look['minHeight'] || ($room < 3 * $look['minHeight'] && ! $this->isFreshForTable())) {
+                $this->openPageFor(3 * $look['minHeight']);
+
+                $here = $this->cutBoxes($row['boxes'], $done, $this->fullWidthRoom() - 2 * $look['padding']);
+                $room = $this->fullWidthRoom($this->notesOfBoxes($here));
+            }
+
+            $here    = $this->cutBoxes($row['boxes'], $done, $room - 2 * $look['padding']);
+            $height  = $this->tableRowHeights([['boxes' => $here, 'header' => $row['header']]], $look)[0];
+            $rest    = false;
+            $isFirst = false;
+
+            $this->addFootnotes($this->notesOfBoxes($here));
+
+            foreach ($here as $i => $box) {
+                $this->drawTableBox($box, $this->engine->getCursorY(), $height, $row['header'], $look);
+
+                $lines    = $done[$i]['lines'] + count($box['content']['lines']);
+                $images   = $done[$i]['images'] + count($box['content']['images']);
+                $done[$i] = ['lines' => $lines, 'images' => $images];
+
+                $content = $row['boxes'][$i]['content'];
+                $rest    = $rest || $lines < count($content['lines']) || $images < count($content['images']);
+            }
+
+            $this->engine->moveCursorY(-$height);
+        } while ($rest);
+    }
+
+    /**
+     * @param  list<TableBox> $boxes
+     * @return list<InlineNote>
+     */
+    private function notesOfBoxes(array $boxes): array
+    {
+        $notes = [];
+
+        foreach ($boxes as $box) {
+            foreach ($box['content']['lines'] as $line) {
+                array_push($notes, ...$line['notes']);
+            }
+        }
+
+        return $notes;
+    }
+
+    /**
+     * What cells show in the given height — one line or image each at
+     * least — of what the previous pages left.
+     *
+     * @param  list<TableBox>                      $boxes
+     * @param  list<array{lines: int, images: int}> $done number of lines and images already drawn
+     * @return list<TableBox>
+     */
+    private function cutBoxes(array $boxes, array $done, float $room): array
+    {
+        $cut = [];
+
+        foreach ($boxes as $i => $box) {
+            ['lines' => $lines, 'images' => $images] = $box['content'];
+            ['lines' => $line, 'images' => $image]   = $done[$i];
+
+            $content = ['lines' => [], 'images' => []];
+            $height  = 0.0;
+
+            for (; isset($lines[$line]); $line++) {
+                $height += $lines[$line]['size'] * self::CELL_LINE_SPACING;
+
+                if ($content['lines'] !== [] && $height > $room) {
+                    break;
+                }
+
+                $content['lines'][] = $lines[$line];
+            }
+
+            for (; ! isset($lines[$line]) && isset($images[$image]); $image++) {
+                $height += $images[$image]['height'] + self::CELL_IMAGE_GAP;
+
+                if (($content['lines'] !== [] || $content['images'] !== []) && $height > $room) {
+                    break;
+                }
+
+                $content['images'][] = $images[$image];
+            }
+
+            $cut[] = $this->tableBox($box['x'], $box['width'], $content);
+        }
+
+        return $cut;
+    }
+
+    /**
+     * Each row is as tall as its tallest cell. The last row a cell spans
+     * makes up for what the others lack.
+     *
+     * @param  non-empty-list<TableLine> $rows
+     * @param  TableLook                 $look
+     * @return non-empty-list<float>
+     */
+    private function tableRowHeights(array $rows, array $look): array
+    {
+        $needed  = [];
+        $heights = [];
+
+        foreach ($rows as $r => $row) {
+            $heights[$r] = $look['minHeight'];
+
+            foreach ($row['boxes'] as $box) {
+                $height = 2 * $look['padding'];
+
+                foreach ($box['content']['lines'] as $line) {
+                    $height += $line['size'] * self::CELL_LINE_SPACING;
+                }
+
+                foreach ($box['content']['images'] as $image) {
+                    $height += $image['height'] + self::CELL_IMAGE_GAP;
+                }
+
+                if ($box['rows'] === 1) {
+                    $heights[$r] = max($heights[$r], $height);
+                } else {
+                    $needed[] = [$r, $r + $box['rows'] - 1, $height];
+                }
+            }
+        }
+
+        foreach ($needed as [$first, $last, $height]) {
+            $missing = $height - array_sum(array_slice($heights, $first, $last - $first + 1));
+
+            if ($missing > 0.0 && isset($heights[$last])) {
+                $heights[$last] += $missing;
+            }
+        }
+
+        return array_values($heights);
+    }
+
+    /**
+     * @param TableBox  $box
+     * @param TableLook $look
+     */
+    private function drawTableBox(array $box, float $topY, float $height, bool $isHeader, array $look): void
+    {
+        $background = $isHeader ? $look['headerBg'] : null;
+
+        if ($background !== null || $look['borderColor'] !== null) {
+            $this->engine->drawRect(
+                $box['x'],
+                $topY - $height,
+                $box['width'],
+                $height,
+                $background,
+                $look['borderColor'],
+                $look['borderWidth'],
+            );
+        }
+
+        $x     = $box['x'] + $look['padding'];
+        $y     = $topY - $look['padding'];
+        $width = max(1.0, $box['width'] - 2 * $look['padding']);
+
+        foreach ($box['content']['lines'] as $line) {
+            $this->drawSegments($line['segments'], $x, $y - $line['size']);
+            $y -= $line['size'] * self::CELL_LINE_SPACING;
+        }
+
+        if ($box['content']['lines'] !== []) {
+            $y -= $look['padding'];
+        }
+
+        foreach ($box['content']['images'] as $image) {
+            if (! $this->drawImage($image['bytes'], $x, $y - $image['height'], $image['width'], $image['height'])
+                && $image['alt'] !== '') {
+                $this->engine->writeWrappedTextAt(
+                    text:      $image['alt'],
+                    fontName:  self::ALT_FONT,
+                    fontSize:  self::ALT_SIZE,
+                    x:         $x,
+                    yTopLeft:  $this->engine->getPageHeight() - $y,
+                    maxWidth:  $width,
+                    r:         self::ALT_GREY,
+                    g:         self::ALT_GREY,
+                    b:         self::ALT_GREY,
+                    maxHeight: $image['height'] + self::CELL_IMAGE_GAP,
+                    ellipsis:  true,
+                );
+            }
+
+            $y -= $image['height'] + self::CELL_IMAGE_GAP;
+        }
     }
 
     /* =============================================================
@@ -1266,8 +2803,8 @@ class PdfRenderer extends AbstractRenderer
 
     private function writeTextZone(TextZone $zone, DocumentInterface $document): void
     {
-        $bg     = $zone->getBackgroundColor();
-        $border = $zone->getBorderColor();
+        $bg     = $this->fillColor($zone->getBackgroundColor());
+        $border = $this->fillColor($zone->getBorderColor());
         $bw     = $zone->getBorderWidth();
 
         if ($bg !== null || $border !== null) {
@@ -1294,6 +2831,7 @@ class PdfRenderer extends AbstractRenderer
 
         $cursorOffset      = 0.0;
         $prevLineHeightPt  = 0.0;
+        $lastNote          = $this->footnoteCounter;
         // Local mirror of lastBlockLineHeight for in-zone stacking —
         // each TextZone is independent so we track its own "tail line"
         // separately and don't pollute the page-level state.
@@ -1306,82 +2844,131 @@ class PdfRenderer extends AbstractRenderer
             $align           = $paraStyle?->getAlignment()->value ?? 'left';
             $firstLineIndent = $paraStyle?->getFirstLineIndent() ?? 0.0;
 
+            if ($maxHeight !== null && $cursorOffset >= $maxHeight) {
+                break;
+            }
+
+            $runs     = array_values($paragraph->getRuns());
+            $plainRun = count($runs) === 1 && $this->isPlainRun($runs[0], $document) ? $runs[0] : null;
+            $lines    = $this->composeLines($plainRun === null ? $runs : [], $document, max(1.0, $maxWidth), $firstLineIndent, false);
+
             // Same overlap-prevention logic as writeParagraph(): if the
-            // first run's font is much bigger than the previous tail
+            // first line's font is much bigger than the previous tail
             // line, push the cursor down enough so its ascender clears
             // the previous baseline. cursorOffset uses top-down
             // coordinates here, so we ADD the reservation.
-            $firstRun      = $paragraph->getRuns()[0] ?? null;
-            $firstRunStyle = $firstRun?->getStyle() ?? $document->getDefaultTextStyle();
             if ($prevLineHeightPt > 0.0) {
-                $ascentEm = $this->engine->getFontMetrics($this->resolveFontName($firstRunStyle))['ascender'];
-                $ascentPt = $ascentEm * $firstRunStyle->getFontSize() / 1000.0;
-                $needed   = max(0.0, $ascentPt - $prevLineHeightPt);
-                $cursorOffset += max($spaceBefore, $needed);
+                $firstStyle = $plainRun?->getStyle() ?? $document->getDefaultTextStyle();
+                $ascentPt   = $lines->valid()
+                    ? $lines->current()['ascent']
+                    : $this->engine->getFontMetrics($this->resolveFontName($firstStyle))['ascender'] * $firstStyle->getFontSize() / 1000.0;
+                $cursorOffset += max($spaceBefore, $ascentPt - $prevLineHeightPt);
             } elseif ($spaceBefore > 0.0) {
                 $cursorOffset += $spaceBefore;
             }
 
-            foreach ($paragraph->getRuns() as $runIndex => $run) {
+            if ($plainRun !== null) {
                 if ($maxHeight !== null && $cursorOffset >= $maxHeight) {
-                    break 2;
+                    break;
                 }
 
-                $remaining = $maxHeight !== null ? $maxHeight - $cursorOffset : null;
-
-                $style = $run->getStyle() ?? $document->getDefaultTextStyle();
-                [$r, $g, $b] = $style->getColorRgb();
-                $isFirstRun  = ($runIndex === 0);
-                $runIndent   = $isFirstRun ? $firstLineIndent : 0.0;
-
-                $link = $run->getLink();
-                if ($link !== null) {
-                    $link->getUrl() !== ''
-                        ? $this->engine->beginLink($link->getHref())
-                        : $this->engine->beginLink(null, $link->getAnchor());
-                }
-
-                $this->engine->setTextDecorations(
-                    $style->isUnderline(),
-                    $style->isStrikethrough(),
-                    $style->getHighlight(),
-                );
+                $style = $this->inlineStyle($plainRun->getStyle() ?? $document->getDefaultTextStyle(), $plainRun->getLink(), false);
+                $this->beginInlineStyle($style);
 
                 try {
                     $result = $this->engine->writeWrappedTextAt(
-                        text:            $run->getText(),
-                        fontName:        $this->resolveFontName($style),
-                        fontSize:        $style->getFontSize(),
+                        text:            $plainRun->getText(),
+                        fontName:        $style['font'],
+                        fontSize:        $style['size'],
                         x:               $textX,
                         yTopLeft:        $textTopY + $cursorOffset,
                         maxWidth:        $maxWidth,
-                        r:               $r,
-                        g:               $g,
-                        b:               $b,
+                        r:               $style['rgb'][0],
+                        g:               $style['rgb'][1],
+                        b:               $style['rgb'][2],
                         lineSpacing:     $lineSpacing,
-                        maxHeight:       $remaining,
+                        maxHeight:       $maxHeight !== null ? $maxHeight - $cursorOffset : null,
                         ellipsis:        $ellipsis,
                         align:           $align,
-                        letterSpacing:   $style->getLetterSpacing(),
-                        firstLineIndent: $runIndent,
+                        letterSpacing:   $style['spacing'],
+                        firstLineIndent: $firstLineIndent,
                     );
                 } finally {
-                    $this->engine->clearTextDecorations();
-                    if ($link !== null) {
-                        $this->engine->endLink();
-                    }
+                    $this->endInlineStyle();
                 }
 
                 $cursorOffset    += $result['consumed'];
-                $prevLineHeightPt = $style->getFontSize() * $lineSpacing;
+                $prevLineHeightPt = $style['size'] * $lineSpacing;
 
                 if ($result['truncated']) {
+                    break;
+                }
+            }
+
+            for ($shift = $firstLineIndent; $lines->valid(); $shift = 0.0) {
+                $line = $lines->current();
+                $lines->next();
+                $height = $line['size'] * $lineSpacing;
+
+                if ($maxHeight !== null && $cursorOffset + $height > $maxHeight) {
                     break 2;
                 }
+
+                if ($ellipsis && $maxHeight !== null && $lines->valid()
+                    && $cursorOffset + $height + $lines->current()['size'] * $lineSpacing > $maxHeight) {
+                    $line = $this->withEllipsis($line, $maxWidth);
+                }
+
+                $notes    = $this->notesOf($line);
+                $lastNote = $notes !== [] ? $notes[count($notes) - 1]['num'] : $lastNote;
+                $this->addZoneFootnotes($notes);
+
+                $this->drawLine(
+                    $line,
+                    $textX + $shift,
+                    $this->engine->getPageHeight() - $textTopY - $cursorOffset - $line['size'],
+                    $maxWidth - $shift,
+                    $align,
+                );
+
+                $cursorOffset    += $height;
+                $prevLineHeightPt = $height;
             }
 
             $cursorOffset += $spaceAfter;
         }
+
+        // Notes of the text cut off are not printed: the next one takes
+        // their number.
+        $this->footnoteCounter = $lastNote;
+    }
+
+    /**
+     * Drops the last words of a line until '…' fits after what is left.
+     *
+     * @param  InlineLine $line
+     * @return InlineLine
+     */
+    private function withEllipsis(array $line, float $width): array
+    {
+        $pieces = $line['pieces'];
+
+        while (($last = array_pop($pieces)) !== null) {
+            $text = rtrim($last['text'], ' ');
+
+            if ($text === '' || $last['note'] !== null) {
+                continue;
+            }
+
+            $end  = $this->piece($text . '…', $last['style']);
+            $used = array_sum(array_column($pieces, 'width')) + $end['width'];
+
+            if ($used <= $width || $pieces === []) {
+                return ['pieces' => [...$pieces, $end], 'width' => $used, 'last' => true] + $line;
+            }
+        }
+
+        return $line;
     }
 
     /* =============================================================
@@ -1405,19 +2992,17 @@ class PdfRenderer extends AbstractRenderer
                 r:        0.12,
                 g:        0.22,
                 b:        0.39,
-                x:        $this->engine->getLeftMargin(),
+                x:        $this->engine->getColumnOriginX(),
             );
             $this->engine->moveCursorY(-8.0);
         }
 
         foreach ($entries as $entry) {
-            $indent   = ($entry['level'] - 1) * 14.0;
+            $indent   = $this->capIndent(($entry['level'] - 1) * 14.0);
             $fontSize = $entry['level'] === 1 ? 12.0 : 11.0;
             $fontName = $entry['level'] === 1 ? 'Helvetica-Bold' : 'Helvetica';
 
-            if ($this->engine->needsNewPage($fontSize * 1.4)) {
-                $this->engine->newPage();
-            }
+            $this->makeRoom($fontSize * 1.4);
 
             $this->engine->beginLink(null, $entry['anchor']);
             try {
@@ -1429,7 +3014,8 @@ class PdfRenderer extends AbstractRenderer
                     g:           0.22,
                     b:           0.39,
                     lineSpacing: 1.4,
-                    x:           $this->engine->getLeftMargin() + $indent,
+                    maxWidth:    max(1.0, $this->engine->getColumnWidth() - $indent),
+                    x:           $this->engine->getColumnOriginX() + $indent,
                 );
             } finally {
                 $this->engine->endLink();
@@ -1444,8 +3030,10 @@ class PdfRenderer extends AbstractRenderer
      | Horizontal rule (v0.8.0)
      |============================================================= */
 
-    private function writeHorizontalRule(HorizontalRule $rule): void
+    private function writeHorizontalRule(HorizontalRule $rule, DocumentInterface $document): void
     {
+        $this->engine->closeColumns();
+
         $contentWidth = $this->engine->getContentWidth();
         $width        = $rule->resolveWidth($contentWidth);
         $thickness    = $rule->getThickness();
@@ -1453,11 +3041,11 @@ class PdfRenderer extends AbstractRenderer
 
         // We want the rule to break to a new page if there isn't enough
         // room for it plus its bottom margin. The engine's onNewPage
-        // hook (set in buildPdf) handles chrome repaint and the
+        // hook (set in layout()) handles chrome repaint and the
         // lastBlockLineHeight reset.
         $totalNeeded = $rule->getMarginTop() + $thickness + $marginBottom;
-        if ($this->engine->needsNewPage($totalNeeded)) {
-            $this->engine->newPage();
+        if ($totalNeeded > $this->fullWidthRoom()) {
+            $this->openPageFor($totalNeeded);
         }
 
         if ($rule->getMarginTop() > 0) {
@@ -1488,7 +3076,16 @@ class PdfRenderer extends AbstractRenderer
         // the same convention as cursorY.
         $this->engine->drawColoredLine($x, $bottomY, $x + $width, $bottomY, $thickness, $rr, $gg, $bb);
 
+        // The reservation below only reaches the next paragraph, in the
+        // first column: the others need the same clearance.
+        if ($this->engine->getColumnCount() > 1) {
+            $style = $document->getDefaultTextStyle();
+            $ascent = $this->engine->getFontMetrics($this->resolveFontName($style))['ascender'] * $style->getFontSize() / 1000.0;
+            $marginBottom = max($marginBottom, $ascent);
+        }
+
         $this->engine->moveCursorY(-($thickness + $marginBottom));
+        $this->engine->closeColumns();
 
         // Trailing-line bookkeeping (v0.8.1): the rule's bottom edge sits
         // exactly `marginBottom` ABOVE the post-rule cursor, so a
@@ -1507,99 +3104,145 @@ class PdfRenderer extends AbstractRenderer
     }
 
     /**
-     * Hex `#RRGGBB` (or `#RGB`) → 0..1 RGB triplet.
+     * Any colour {@see Color} reads → 0..1 RGB triplet.
      *
      * @return array{0: float, 1: float, 2: float}
      */
     private function hexToRgb(string $hex): array
     {
-        $hex = ltrim($hex, '#');
-        if (strlen($hex) === 3) {
-            $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
-        }
-        if (strlen($hex) !== 6) {
-            return [0.6, 0.6, 0.6]; // sensible grey fallback
-        }
-        return [
-            (float) (hexdec(substr($hex, 0, 2)) / 255.0),
-            (float) (hexdec(substr($hex, 2, 2)) / 255.0),
-            (float) (hexdec(substr($hex, 4, 2)) / 255.0),
-        ];
+        return Color::toRgb($hex) ?? [0.6, 0.6, 0.6]; // sensible grey fallback
+    }
+
+    /**
+     * A background colour, or null — nothing painted — when the value is not
+     * one: `transparent`, `inherit`, a typo… Any default would hide the text.
+     */
+    private function fillColor(?string $color): ?string
+    {
+        $hex = $color !== null ? Color::toHex($color) : null;
+
+        return $hex !== null ? '#' . $hex : null;
     }
 
     /* =============================================================
      | Images
      |============================================================= */
 
-    private function writeImage(Image $image): void
-    {
-        $tmpPath = null;
-        $src = $this->resolveImagePath($image, $tmpPath);
+    private const ALT_FONT = 'Helvetica-Oblique';
+    private const ALT_SIZE = 10.0;
+    private const ALT_GREY = 0.42;
 
-        if ($src === null) {
+    /**
+     * An image is scaled down to fit between the margins. It stays in its
+     * column when it is not wider; the alternative text stands for one that
+     * cannot be embedded.
+     */
+    private function writeImage(Image $image, DocumentInterface $document): void
+    {
+        $bytes = $this->imageBytes($image);
+
+        if ($bytes === null) {
             return;
         }
 
-        $w = $image->getWidth() ?: 200;
-        $h = $image->getHeight() ?: 150;
+        $size = $this->imageSize($image, $bytes);
 
-        $pdfW = (float) $w;
-        $pdfH = (float) $h;
+        if ($size === null) {
+            $this->writeImageAlt($image, $document);
 
-        $maxW = $this->engine->getContentWidth();
-        if ($pdfW > $maxW) {
-            $ratio = $maxW / $pdfW;
-            $pdfW = $maxW;
-            $pdfH *= $ratio;
+            return;
         }
 
-        if ($this->engine->needsNewPage($pdfH)) {
-            $this->engine->newPage();
+        $scale  = min(1.0, $this->engine->getContentWidth() / $size[0], $this->bodyHeight() / $size[1]);
+        $width  = $size[0] * $scale;
+        $height = $size[1] * $scale;
+
+        // Rounding must not push an image as tall as the page to a new one.
+        $needed = $height - 0.01;
+
+        if ($width <= $this->engine->getColumnWidth() + 0.01) {
+            $this->makeRoom($needed);
+            $isDrawn = $this->drawImage($bytes, $this->engine->getColumnOriginX(), $this->engine->getCursorY() - $height, $width, $height);
+            $this->engine->moveCursorY($isDrawn ? -($height + 10) : 0.0);
+        } else {
+            $this->engine->closeColumns();
+
+            if ($needed > $this->fullWidthRoom()) {
+                $this->openPageFor($needed);
+            }
+
+            $isDrawn = $this->drawImage($bytes, $this->engine->getLeftMargin(), $this->engine->getCursorY() - $height, $width, $height);
+            $this->engine->moveCursorY($isDrawn ? -($height + 10) : 0.0);
+            $this->engine->closeColumns();
         }
 
-        $y = $this->engine->getCursorY() - $pdfH;
-
-        $this->engine->drawImage($src, $this->engine->getLeftMargin(), $y, $pdfW, $pdfH);
-        $this->engine->moveCursorY(-($pdfH + 10));
-
-        if ($tmpPath !== null) {
-            @unlink($tmpPath);
+        if (! $isDrawn) {
+            $this->writeImageAlt($image, $document);
         }
+    }
+
+    private function writeImageAlt(Image $image, DocumentInterface $document): void
+    {
+        if ($image->getAlt() === '') {
+            return;
+        }
+
+        $style = (clone $document->getDefaultTextStyle())->setItalic()->setColor('#6B7280');
+        $this->writeParagraph((new Paragraph())->addRun(new TextRun($image->getAlt(), $style)), $document, 0.0);
     }
 
     /**
-     * Résout le chemin d'une Image utilisable par le PdfEngine. Si
-     * l'image n'a qu'un buffer en mémoire, écrit un fichier temporaire
-     * (que l'appelant doit ensuite supprimer).
+     * Octets d'une image, ou null si elle n'a rien à montrer. Ceux que porte
+     * l'élément priment sur `src`, qui n'est alors qu'un nom
+     * (« embedded.png ») ; à défaut, seul un fichier qu'{@see ImageSource}
+     * autorise est lu — `src` a pu être choisi par l'auteur d'un document
+     * converti.
      */
-    private function resolveImagePath(Image $image, ?string &$tmpPath = null): ?string
+    private function imageBytes(Image $image): ?string
     {
-        $src = $image->getSrc();
-        $tmpPath = null;
+        $data = $image->getData();
 
-        if ((! $src || ! file_exists($src)) && $image->hasData()) {
-            $extension = match ($image->getMimeType()) {
-                'image/jpeg', 'image/jpg' => 'jpg',
-                'image/gif' => 'gif',
-                default => 'png',
-            };
-            $tmpPath = tempnam(sys_get_temp_dir(), 'paperdoc_img_') . '.' . $extension;
-            if (@file_put_contents($tmpPath, $image->getData()) !== false) {
-                $src = $tmpPath;
-            } else {
-                $tmpPath = null;
-            }
-        }
+        return $data !== null && $data !== '' ? $data : ImageSource::read($image->getSrc());
+    }
 
-        if (! $src || ! file_exists($src)) {
+    /**
+     * Size at which an image is drawn before it is fitted to its container
+     * (1 px = 1 pt). A dimension the element does not give is derived from
+     * the picture, keeping its proportions.
+     *
+     * @return array{float, float}|null null when the bytes are not a picture
+     */
+    private function imageSize(Image $image, string $bytes): ?array
+    {
+        $info = @getimagesizefromstring($bytes);
+
+        if ($info === false || $info[0] < 1 || $info[1] < 1) {
             return null;
         }
 
-        return $src;
+        $width  = (float) max(0, $image->getWidth());
+        $height = (float) max(0, $image->getHeight());
+        $ratio  = $info[0] / $info[1];
+
+        if ($width <= 0.0 && $height <= 0.0) {
+            return [(float) $info[0], (float) $info[1]];
+        }
+
+        return [
+            $width > 0.0 ? $width : $height * $ratio,
+            $height > 0.0 ? $height : $width / $ratio,
+        ];
     }
 
-    private function isTempFile(string $path, Image $image): bool
+    /**
+     * @return bool false when the engine cannot embed the picture (a format
+     *              or a corruption GD does not decode): nothing was drawn
+     */
+    private function drawImage(string $bytes, float $x, float $y, float $width, float $height): bool
     {
-        return $path !== $image->getSrc();
+        $before = $this->engine->getPageContentLength();
+        $this->engine->drawImageData($bytes, $x, $y, $width, $height);
+
+        return $this->engine->getPageContentLength() > $before;
     }
 }

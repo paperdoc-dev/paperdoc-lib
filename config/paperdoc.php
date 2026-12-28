@@ -4,87 +4,15 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Default Format
-    |--------------------------------------------------------------------------
-    |
-    | The default output format when none is specified.
-    |
-    */
-
-    'default_format' => 'pdf',
-
-    /*
-    |--------------------------------------------------------------------------
-    | Default Text Style
-    |--------------------------------------------------------------------------
-    |
-    | Default typography settings applied to all documents.
-    |
-    */
-
-    'default_style' => [
-        'font_family' => 'Helvetica',
-        'font_size'   => 12.0,
-        'color'       => '#000000',
-    ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | PDF Settings
-    |--------------------------------------------------------------------------
-    |
-    | Configuration for the native PDF writer.
-    |
-    */
-
-    'pdf' => [
-        'page_width'    => 595.28,  // A4 in points
-        'page_height'   => 841.89,
-        'margin_top'    => 40,
-        'margin_bottom' => 40,
-        'margin_left'   => 40,
-        'margin_right'  => 40,
-        'creator'       => 'Paperdoc',
-    ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | HTML Settings
-    |--------------------------------------------------------------------------
-    |
-    | Configuration for the HTML writer.
-    |
-    */
-
-    'html' => [
-        'charset' => 'UTF-8',
-        'lang'    => 'fr',
-    ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | CSV Settings
-    |--------------------------------------------------------------------------
-    |
-    | Configuration for the CSV writer/parser.
-    |
-    */
-
-    'csv' => [
-        'delimiter' => ',',
-        'enclosure' => '"',
-        'escape'    => '\\',
-        'bom'       => true,
-    ],
-
-    /*
-    |--------------------------------------------------------------------------
     | OCR Settings
     |--------------------------------------------------------------------------
     |
     | Configuration for Optical Character Recognition on scanned documents.
     |
     | - enabled: true = always run OCR, false = never, 'auto' = auto-detect
+    |   (only sections made of pictures with at most 60 characters of text, such
+    |   as a page number, which the recognised text replaces; a section holding
+    |   more text, a table, a list, a heading, a quotation or code is left alone)
     | - driver: the OCR engine to use (currently 'tesseract')
     | - min_text_ratio: auto-detection threshold — if the ratio of text elements
     |   to total elements is below this value, the page is considered scanned
@@ -100,6 +28,8 @@ return [
         // Parallel processing: number of concurrent OCR processes
         // 'auto' = number of CPU cores, or set a fixed integer
         'pool_size'       => function_exists('env') ? env('PAPERDOC_OCR_POOL_SIZE', 'auto') : 'auto',
+
+        // Seconds a recognition may take, 0 for no limit
         'process_timeout' => function_exists('env') ? (int) env('PAPERDOC_OCR_TIMEOUT', 60) : 60,
 
         'tesseract' => [
@@ -114,7 +44,8 @@ return [
         |
         | Multi-layer pipeline applied after noise filtering, before LLM.
         |
-        | Layer 1 (char_substitution): OCR confusion table (0→O, rn→m, |→I…)
+        | Layer 1 (char_substitution): OCR confusions the context gives away (W0RLD → WORLD,
+        |                              2O24 → 2024); rn → m only with the layer 2 dictionary
         | Layer 2 (spell_correction):  Levenshtein + dictionary
         | Layer 3 (ngram):             Bigram/trigram language model
         | Layer 4 (patterns):          Date, phone, IBAN, amount recognition

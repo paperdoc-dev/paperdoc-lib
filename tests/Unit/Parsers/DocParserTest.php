@@ -68,6 +68,11 @@ class DocParserTest extends TestCase
 
         $this->assertSame('doc', $doc->getFormat());
         $this->assertGreaterThanOrEqual(1, count($doc->getSections()));
+
+        $elements = $doc->getSections()[0]->getElements();
+        $this->assertCount(1, $elements);
+        $this->assertInstanceOf(Paragraph::class, $elements[0]);
+        $this->assertSame('Hello World from DOC format', $elements[0]->getPlainText());
     }
 
     public function test_format_is_doc(): void
@@ -154,7 +159,7 @@ class DocParserTest extends TestCase
         $header = substr_replace($header, pack('V', 0), 44, 4);
         $header = substr_replace($header, pack('V', 0x00001000), 56, 4);
 
-        $header = substr_replace($header, pack('V', 0), 48, 4);
+        $header = substr_replace($header, pack('V', 1), 48, 4);
 
         $header = substr_replace($header, pack('V', 0xFFFFFFFE), 60, 4);
         $header = substr_replace($header, pack('V', 0), 64, 4);
@@ -171,8 +176,14 @@ class DocParserTest extends TestCase
         $fat = str_repeat("\x00", $sectorSize);
         $fat = substr_replace($fat, pack('V', 0xFFFFFFFD), 0, 4);
         $fat = substr_replace($fat, pack('V', 0xFFFFFFFE), 4, 4);
-        $fat = substr_replace($fat, pack('V', 0xFFFFFFFE), 8, 4);
-        for ($i = 3; $i < 128; $i++) {
+        // WordDocument: sectors 2 to 9. Below 4096 bytes a stream belongs to
+        // the mini-stream, which this file does not have.
+        $streamSectors = 8;
+        for ($i = 2; $i < 1 + $streamSectors; $i++) {
+            $fat = substr_replace($fat, pack('V', $i + 1), $i * 4, 4);
+        }
+        $fat = substr_replace($fat, pack('V', 0xFFFFFFFE), (1 + $streamSectors) * 4, 4);
+        for ($i = 2 + $streamSectors; $i < 128; $i++) {
             $fat = substr_replace($fat, pack('V', 0xFFFFFFFF), $i * 4, 4);
         }
 
@@ -198,18 +209,18 @@ class DocParserTest extends TestCase
         $wordDocEntry = substr_replace($wordDocEntry, pack('V', 0xFFFFFFFF), 72, 4);
         $wordDocEntry = substr_replace($wordDocEntry, pack('V', 0xFFFFFFFF), 76, 4);
         $wordDocEntry = substr_replace($wordDocEntry, pack('V', 2), 116, 4);
-        $wordDocEntry = substr_replace($wordDocEntry, pack('V', $sectorSize), 120, 4);
+        $wordDocEntry = substr_replace($wordDocEntry, pack('V', $streamSectors * $sectorSize), 120, 4);
 
         $dir = substr_replace($dir, $rootEntry, 0, 128);
         $dir = substr_replace($dir, $wordDocEntry, 128, 128);
 
-        $wordDocStream = str_repeat("\x00", $sectorSize);
+        $wordDocStream = str_repeat("\x00", $streamSectors * $sectorSize);
 
         $wordDocStream = substr_replace($wordDocStream, pack('v', 0xA5EC), 0, 2);
         $wordDocStream = substr_replace($wordDocStream, pack('v', 0x00C1), 2, 2);
 
         $textBytes = $text . "\r";
-        $textOffset = 256;
+        $textOffset = 2048;
         $wordDocStream = substr_replace($wordDocStream, $textBytes, $textOffset, strlen($textBytes));
 
         $fileContent = $header . $fat . $dir . $wordDocStream;

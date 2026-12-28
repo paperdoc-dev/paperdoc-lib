@@ -25,6 +25,14 @@ class Ole2Writer
     private const ENDOFCHAIN = 0xFFFFFFFE;
     private const FREESECT   = 0xFFFFFFFF;
     private const FATSECT    = 0xFFFFFFFD;
+    private const DIFSECT    = 0xFFFFFFFC;
+    private const NOSTREAM   = 0xFFFFFFFF;
+
+    private const HEADER_DIFAT_ENTRIES     = 109; // FAT sectors listed in the header
+    private const DIFAT_ENTRIES_PER_SECTOR = 127; // a DIFAT sector ends with the id of the next one
+
+    private const COLOR_RED   = 0;
+    private const COLOR_BLACK = 1;
 
     /** @var array<int, array{name: string, data: string}> */
     private array $streams = [];
@@ -63,11 +71,7 @@ class Ole2Writer
             $output .= $this->padToSector($layout['miniFatBin'], "\xFF");
         }
 
-        $output .= str_pad(
-            $this->buildDirectoryData($layout),
-            $layout['numDirSectors'] * self::SECTOR_SIZE,
-            "\x00",
-        );
+        $output .= $this->buildDirectoryData($layout);
 
         $fatBin = '';
         foreach ($layout['fat'] as $entry) {
@@ -75,7 +79,7 @@ class Ole2Writer
         }
         $output .= str_pad($fatBin, $layout['numFatSectors'] * self::SECTOR_SIZE, "\xFF");
 
-        return $output;
+        return $output . $this->buildDifatSectors($layout);
     }
 
     private function padToSector(string $data, string $pad = "\x00"): string
@@ -98,7 +102,8 @@ class Ole2Writer
      * @return array{streamStarts: int[], isMini: bool[], miniStream: string,
      *               miniFatBin: string, miniStreamStart: int, miniFatStart: int,
      *               numMiniFatSectors: int, dirStart: int, fatStart: int,
-     *               numDirSectors: int, numFatSectors: int, fat: int[]}
+     *               numDirSectors: int, numFatSectors: int, difatStart: int,
+     *               numDifatSectors: int, fat: int[]}
      */
     private function planLayout(): array
     {
@@ -174,12 +179,19 @@ class Ole2Writer
         $dirStart = $sectorIdx;
         $sectorIdx += $numDirSectors;
 
-        $numFatSectors = 1;
-        while (($sectorIdx + $numFatSectors) > $numFatSectors * self::ENTRIES_PER_SECTOR) {
+        // The FAT also describes the sectors that hold it, and those of the
+        // DIFAT, which lists the FAT sectors the header has no room for.
+        $numFatSectors   = 1;
+        $numDifatSectors = 0;
+        while (($sectorIdx + $numFatSectors + $numDifatSectors) > $numFatSectors * self::ENTRIES_PER_SECTOR) {
             $numFatSectors++;
+            $numDifatSectors = (int) ceil(
+                max(0, $numFatSectors - self::HEADER_DIFAT_ENTRIES) / self::DIFAT_ENTRIES_PER_SECTOR,
+            );
         }
         $fatStart = $sectorIdx;
-        $totalSectors = $sectorIdx + $numFatSectors;
+        $difatStart = $fatStart + $numFatSectors;
+        $totalSectors = $difatStart + $numDifatSectors;
 
         // 3. FAT chains for everything held in normal sectors.
         $fat = array_fill(0, $totalSectors, self::FREESECT);
@@ -212,6 +224,10 @@ class Ole2Writer
             $fat[$fatStart + $s] = self::FATSECT;
         }
 
+        for ($s = 0; $s < $numDifatSectors; $s++) {
+            $fat[$difatStart + $s] = self::DIFSECT;
+        }
+
         return [
             'streamStarts'      => $streamStarts,
             'isMini'            => $isMini,
@@ -224,6 +240,8 @@ class Ole2Writer
             'fatStart'          => $fatStart,
             'numDirSectors'     => $numDirSectors,
             'numFatSectors'     => $numFatSectors,
+            'difatStart'        => $numDifatSectors > 0 ? $difatStart : self::ENDOFCHAIN,
+            'numDifatSectors'   => $numDifatSectors,
             'fat'               => $fat,
         ];
     }
@@ -236,7 +254,8 @@ class Ole2Writer
      * @param array{streamStarts: int[], isMini: bool[], miniStream: string,
      *               miniFatBin: string, miniStreamStart: int, miniFatStart: int,
      *               numMiniFatSectors: int, dirStart: int, fatStart: int,
-     *               numDirSectors: int, numFatSectors: int, fat: int[]} $layout
+     *               numDirSectors: int, numFatSectors: int, difatStart: int,
+     *               numDifatSectors: int, fat: int[]} $layout
      */
     private function buildHeader(array $layout): string
     {
@@ -255,16 +274,46 @@ class Ole2Writer
         $h .= pack('V', self::MINI_STREAM_CUTOFF);  // mini-stream cutoff (4096)
         $h .= pack('V', $layout['miniFatStart']);    // first mini-FAT sector
         $h .= pack('V', $layout['numMiniFatSectors']);
-        $h .= pack('V', self::ENDOFCHAIN);           // first DIFAT sector (none)
-        $h .= pack('V', 0);                         // num DIFAT sectors
+        $h .= pack('V', $layout['difatStart']);      // first DIFAT sector
+        $h .= pack('V', $layout['numDifatSectors']);
 
-        for ($i = 0; $i < 109; $i++) {
+        for ($i = 0; $i < self::HEADER_DIFAT_ENTRIES; $i++) {
             $h .= pack('V', ($i < $layout['numFatSectors'])
                 ? $layout['fatStart'] + $i
                 : self::FREESECT);
         }
 
         return $h;
+    }
+
+    /* =============================================================
+     | DIFAT (locations of the FAT sectors beyond the 109th)
+     |============================================================= */
+
+    /**
+     * @param array{streamStarts: int[], isMini: bool[], miniStream: string,
+     *               miniFatBin: string, miniStreamStart: int, miniFatStart: int,
+     *               numMiniFatSectors: int, dirStart: int, fatStart: int,
+     *               numDirSectors: int, numFatSectors: int, difatStart: int,
+     *               numDifatSectors: int, fat: int[]} $layout
+     */
+    private function buildDifatSectors(array $layout): string
+    {
+        $data = '';
+
+        for ($d = 0; $d < $layout['numDifatSectors']; $d++) {
+            $first = self::HEADER_DIFAT_ENTRIES + $d * self::DIFAT_ENTRIES_PER_SECTOR;
+
+            for ($i = $first; $i < $first + self::DIFAT_ENTRIES_PER_SECTOR; $i++) {
+                $data .= pack('V', ($i < $layout['numFatSectors']) ? $layout['fatStart'] + $i : self::FREESECT);
+            }
+
+            $data .= pack('V', ($d + 1 < $layout['numDifatSectors'])
+                ? $layout['difatStart'] + $d + 1
+                : self::ENDOFCHAIN);
+        }
+
+        return $data;
     }
 
     /* =============================================================
@@ -275,11 +324,13 @@ class Ole2Writer
      * @param array{streamStarts: int[], isMini: bool[], miniStream: string,
      *               miniFatBin: string, miniStreamStart: int, miniFatStart: int,
      *               numMiniFatSectors: int, dirStart: int, fatStart: int,
-     *               numDirSectors: int, numFatSectors: int, fat: int[]} $layout
+     *               numDirSectors: int, numFatSectors: int, difatStart: int,
+     *               numDifatSectors: int, fat: int[]} $layout
      */
     private function buildDirectoryData(array $layout): string
     {
         $data = '';
+        $tree = $this->buildSiblingTree();
 
         // Root Entry — owns the mini-stream: its sector chain and byte length
         // are how a reader locates the storage backing every small stream.
@@ -288,26 +339,86 @@ class Ole2Writer
             5,
             $layout['miniStreamStart'],
             strlen($layout['miniStream']),
-            count($this->streams) > 0 ? 1 : self::FREESECT,
+            $tree['root'],
         );
 
         foreach ($this->streams as $i => $stream) {
-            $nextSibling = ($i + 1 < count($this->streams))
-                ? $i + 2   // directory indices are 1-based for children
-                : self::FREESECT;
-
             $data .= $this->packDirEntry(
                 $stream['name'],
                 2, // TYPE_STREAM
                 $layout['streamStarts'][$i],
                 strlen($stream['data']),
-                self::FREESECT,
-                self::FREESECT,
-                $nextSibling,
+                self::NOSTREAM,
+                $tree['left'][$i],
+                $tree['right'][$i],
+                $tree['color'][$i],
             );
         }
 
-        return $data;
+        // Unallocated entries are zeroed except for their three links:
+        // 0 there would be the id of the root entry — [MS-CFB] 2.6.1.
+        $free = str_repeat("\x00", 68) . str_repeat("\xFF", 12) . str_repeat("\x00", 48);
+
+        return $data . str_repeat($free, $layout['numDirSectors'] * self::DIRS_PER_SECTOR - 1 - count($this->streams));
+    }
+
+    /**
+     * Links the streams as the red-black tree through which a conformant
+     * reader looks them up — [MS-CFB] 2.6.4: shorter names first, then by
+     * upper-cased UTF-16 code units. Directory ids stay in insertion order
+     * (stream $i is entry $i + 1).
+     *
+     * @return array{root: int, left: array<int, int>, right: array<int, int>, color: array<int, int>}
+     */
+    private function buildSiblingTree(): array
+    {
+        $keys = [];
+
+        foreach ($this->streams as $i => $stream) {
+            $upper = mb_convert_case($stream['name'], MB_CASE_UPPER_SIMPLE, 'UTF-8');
+            $keys[$i] = [
+                strlen(mb_convert_encoding($stream['name'], 'UTF-16BE', 'UTF-8')),
+                mb_convert_encoding($upper, 'UTF-16BE', 'UTF-8'),
+            ];
+        }
+
+        $order = array_keys($keys);
+        usort($order, static fn (int $a, int $b): int => $keys[$a][0] <=> $keys[$b][0]
+            ?: strcmp($keys[$a][1], $keys[$b][1]));
+
+        // Split at the median, only the deepest level of the tree can be
+        // incomplete: making it red gives every path as many black nodes.
+        $fullLevels = 0;
+        while ((2 << $fullLevels) - 1 <= count($order)) {
+            $fullLevels++;
+        }
+
+        $tree = ['root' => self::NOSTREAM, 'left' => [], 'right' => [], 'color' => []];
+        $tree['root'] = $this->linkSiblings($order, $fullLevels, $tree);
+
+        return $tree;
+    }
+
+    /**
+     * @param list<int> $order  indexes of the streams of a subtree, sorted by name
+     * @param array{root: int, left: array<int, int>, right: array<int, int>, color: array<int, int>} $tree
+     *
+     * @return int directory id of the root of the subtree
+     */
+    private function linkSiblings(array $order, int $blackLevels, array &$tree): int
+    {
+        if ($order === []) {
+            return self::NOSTREAM;
+        }
+
+        $middle = intdiv(count($order), 2);
+        $stream = $order[$middle];
+
+        $tree['color'][$stream] = $blackLevels > 0 ? self::COLOR_BLACK : self::COLOR_RED;
+        $tree['left'][$stream]  = $this->linkSiblings(array_slice($order, 0, $middle), $blackLevels - 1, $tree);
+        $tree['right'][$stream] = $this->linkSiblings(array_slice($order, $middle + 1), $blackLevels - 1, $tree);
+
+        return $stream + 1;
     }
 
     /**
@@ -318,9 +429,10 @@ class Ole2Writer
         int $type,
         int $startSector,
         int $size,
-        int $child = self::FREESECT,
-        int $leftSibling = self::FREESECT,
-        int $rightSibling = self::FREESECT,
+        int $child = self::NOSTREAM,
+        int $leftSibling = self::NOSTREAM,
+        int $rightSibling = self::NOSTREAM,
+        int $color = self::COLOR_BLACK,
     ): string {
         $nameUtf16 = mb_convert_encoding($name, 'UTF-16LE', 'UTF-8') . "\x00\x00";
         $nameSize  = min(strlen($nameUtf16), 64);
@@ -328,7 +440,7 @@ class Ole2Writer
         $d  = str_pad(substr($nameUtf16, 0, 64), 64, "\x00");
         $d .= pack('v', $nameSize);
         $d .= pack('C', $type);
-        $d .= pack('C', 1);                    // color: black
+        $d .= pack('C', $color);
         $d .= pack('V', $leftSibling);
         $d .= pack('V', $rightSibling);
         $d .= pack('V', $child);

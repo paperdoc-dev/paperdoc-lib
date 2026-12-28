@@ -239,7 +239,7 @@ class PdfEngineTest extends TestCase
             $this->markTestSkipped('GD with GIF is required to build the fixture');
         }
 
-        $tmp = tempnam(sys_get_temp_dir(), 'pdftgif_') . '.gif';
+        $tmp = sys_get_temp_dir() . '/' . uniqid('pdftgif_', true) . '.gif';
         $im  = imagecreate(2, 2);
         $this->assertNotFalse($im);
         imagecolorallocate($im, 0, 0, 0);

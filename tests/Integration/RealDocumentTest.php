@@ -90,7 +90,7 @@ class RealDocumentTest extends TestCase
         $this->assertFileExists($path);
         $content = file_get_contents($path);
         $this->assertStringStartsWith('%PDF-1.4', $content);
-        $this->assertStringContainsString('Rapport Mensuel', $content);
+        $this->assertSame('Rapport Mensuel — Février 2026', DocumentManager::open($path)->getTitle());
         $this->assertStringContainsString('/Type /Catalog', $content);
         $this->assertStringContainsString('/Type /Pages', $content);
         $this->assertGreaterThan(1000, strlen($content));

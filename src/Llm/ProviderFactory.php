@@ -13,7 +13,7 @@ class ProviderFactory
     /**
      * @param array<string, mixed> $config
      */
-    public static function make(array $config): LlmProviderInterface
+    public static function make(#[\SensitiveParameter] array $config): LlmProviderInterface
     {
         $model   = Cast::asString($config['model'] ?? 'gpt-4o-mini', 'gpt-4o-mini');
         $apiKey  = Cast::asString($config['api_key'] ?? '');

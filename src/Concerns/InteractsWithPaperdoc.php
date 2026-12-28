@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Paperdoc\Concerns;
 
 use Paperdoc\Contracts\DocumentInterface;
+use Paperdoc\Enum\Format;
 use Paperdoc\Support\DocumentManager;
 
 /**
@@ -13,30 +14,37 @@ use Paperdoc\Support\DocumentManager;
  */
 trait InteractsWithPaperdoc
 {
-    protected function createDocument(string $format, string $title = ''): DocumentInterface
+    protected function createDocument(Format|string $format, string $title = ''): DocumentInterface
     {
         return DocumentManager::create($format, $title);
     }
 
-    protected function openDocument(string $filename): DocumentInterface
+    /**
+     * @param array{ocr?: bool|string, llm?: bool, language?: string, format?: Format|string} $options
+     */
+    protected function openDocument(string $filename, array $options = []): DocumentInterface
     {
-        return DocumentManager::open($filename);
+        return DocumentManager::open($filename, $options);
     }
 
     protected function saveDocument(
         DocumentInterface $document,
         string $filename,
-        ?string $format = null,
+        Format|string|null $format = null,
     ): void {
         DocumentManager::save($document, $filename, $format);
     }
 
+    /**
+     * @param array{ocr?: bool|string, llm?: bool, language?: string, format?: Format|string} $options
+     */
     protected function convertDocument(
         string $sourceFile,
         string $targetFile,
-        string $targetFormat,
+        Format|string $targetFormat,
+        array $options = [],
     ): void {
-        DocumentManager::convert($sourceFile, $targetFile, $targetFormat);
+        DocumentManager::convert($sourceFile, $targetFile, $targetFormat, $options);
     }
 
     /**

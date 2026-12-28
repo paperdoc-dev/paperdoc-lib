@@ -6,7 +6,9 @@ namespace Paperdoc\Renderers;
 
 use Paperdoc\Contracts\DocumentInterface;
 use Paperdoc\Document\{Paragraph, Table};
-use Paperdoc\Support\Cast;
+use Paperdoc\Exceptions\RendererException;
+use Paperdoc\Support\{Cast, Xml};
+use Paperdoc\Support\Spreadsheet\{CellValue, SheetNames};
 
 /**
  * Renderer XLSX natif utilisant ZipArchive + XML.
@@ -22,10 +24,20 @@ class XlsxRenderer extends AbstractRenderer
     {
         $tmp = tempnam(sys_get_temp_dir(), 'paperdoc_xlsx_');
 
+        if ($tmp === false) {
+            throw new RendererException('Impossible de créer un fichier temporaire pour le XLSX');
+        }
+
         try {
             $this->buildXlsx($document, $tmp);
 
-            return file_get_contents($tmp) ?: '';
+            $content = file_get_contents($tmp);
+
+            if ($content === false) {
+                throw new RendererException("Impossible de lire le fichier XLSX : {$tmp}");
+            }
+
+            return $content;
         } finally {
             @unlink($tmp);
         }
@@ -39,37 +51,58 @@ class XlsxRenderer extends AbstractRenderer
 
     private function buildXlsx(DocumentInterface $document, string $filename): void
     {
-        $zip = new \ZipArchive();
-
-        if ($zip->open($filename, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
-            throw new \RuntimeException("Impossible de créer le fichier XLSX : {$filename}");
-        }
-
         $sheets = $this->collectSheets($document);
 
-        $zip->addFromString('[Content_Types].xml', $this->buildContentTypes($sheets));
-        $zip->addFromString('_rels/.rels', $this->buildRootRels());
-        $zip->addFromString('xl/workbook.xml', $this->buildWorkbook($sheets));
-        $zip->addFromString('xl/_rels/workbook.xml.rels', $this->buildWorkbookRels($sheets));
-        $zip->addFromString('xl/styles.xml', $this->buildStyles());
+        $parts = [
+            '[Content_Types].xml' => $this->buildContentTypes($sheets),
+            '_rels/.rels' => $this->buildRootRels(),
+            'xl/workbook.xml' => $this->buildWorkbook($sheets),
+            'xl/_rels/workbook.xml.rels' => $this->buildWorkbookRels($sheets),
+            'xl/styles.xml' => $this->buildStyles(),
+        ];
 
         $allStrings = [];
+        $stringIndex = [];
         $sheetXmls = [];
 
         foreach ($sheets as $i => $sheet) {
-            $xml = $this->buildSheet($sheet['rows'], $allStrings);
+            $xml = $this->buildSheet($sheet['rows'], $allStrings, $stringIndex);
             $sheetXmls[] = $xml;
         }
 
-        $zip->addFromString('xl/sharedStrings.xml', $this->buildSharedStrings($allStrings));
+        $parts['xl/sharedStrings.xml'] = $this->buildSharedStrings($allStrings);
 
         foreach ($sheetXmls as $i => $xml) {
-            $zip->addFromString("xl/worksheets/sheet" . ($i + 1) . ".xml", $xml);
+            $parts["xl/worksheets/sheet" . ($i + 1) . ".xml"] = $xml;
         }
 
-        $zip->addFromString('docProps/core.xml', $this->buildCoreMeta($document));
+        $parts['docProps/core.xml'] = $this->buildCoreMeta($document);
 
-        $zip->close();
+        // Only now that everything is rendered: a document that cannot be
+        // must not cost the file it was to replace.
+        $zip = new \ZipArchive();
+
+        if ($zip->open($filename, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+            throw new RendererException("Impossible de créer le fichier XLSX : {$filename}");
+        }
+
+        foreach ($parts as $name => $content) {
+            if (! $zip->addFromString($name, $content)) {
+                // Closing writes the parts added so far: a workbook with a
+                // part missing must not be left behind.
+                @$zip->close();
+                @unlink($filename);
+
+                throw new RendererException("Impossible d'écrire le fichier XLSX : {$filename}");
+            }
+        }
+
+        // The archive only reaches the disk here: this is where a full
+        // disk or a refused file name shows. Silenced because the
+        // exception says it, once.
+        if (! @$zip->close()) {
+            throw new RendererException("Impossible d'écrire le fichier XLSX : {$filename}");
+        }
     }
 
     /**
@@ -78,16 +111,20 @@ class XlsxRenderer extends AbstractRenderer
     private function collectSheets(DocumentInterface $document): array
     {
         $sheets = [];
+        $names = new SheetNames();
 
         foreach ($document->getSections() as $section) {
             $rows = [];
 
-            foreach ($section->getElements() as $element) {
+            // A sheet has rows and nothing else: headings, list items,
+            // code lines and quoted paragraphs each take one, like
+            // paragraphs do.
+            foreach ($this->flattenBlocks($section->getElements()) as $element) {
                 if ($element instanceof Table) {
                     foreach ($element->getRows() as $row) {
                         $cells = [];
                         foreach ($row->getCells() as $cell) {
-                            $cells[] = $cell->getPlainText();
+                            $cells[] = $this->textOfCell($cell);
                         }
                         $rows[] = $cells;
                     }
@@ -100,8 +137,7 @@ class XlsxRenderer extends AbstractRenderer
             }
 
             if (! empty($rows)) {
-                $name = $section->getName() ?: 'Sheet' . (count($sheets) + 1);
-                $name = substr(Cast::asString(preg_replace('/[\\\\\/\?\*\[\]:]+/', '_', $name), $name), 0, 31);
+                $name = $names->add($section->getName(), count($sheets) + 1);
                 $sheets[] = ['name' => $name, 'rows' => $rows];
             }
         }
@@ -116,8 +152,10 @@ class XlsxRenderer extends AbstractRenderer
     /**
      * @param array<int, string[]> $rows
      * @param string[] $allStrings
+     * @param array<int|string, int> $stringIndex position of each string in $allStrings
+     *                                           (PHP turns the key "12" into the integer 12)
      */
-    private function buildSheet(array $rows, array &$allStrings): string
+    private function buildSheet(array $rows, array &$allStrings, array &$stringIndex): string
     {
         $xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' . "\n";
         $xml .= '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">';
@@ -131,13 +169,14 @@ class XlsxRenderer extends AbstractRenderer
                 $colLetter = $this->colIndexToLetter($colIdx);
                 $ref = $colLetter . $rowNum;
 
-                if (is_numeric($value)) {
+                if (CellValue::isNumber($value)) {
                     $xml .= "<c r=\"{$ref}\"><v>" . $this->escapeXml($value) . "</v></c>";
                 } else {
-                    $stringIdx = array_search($value, $allStrings, true);
-                    if ($stringIdx === false) {
+                    $stringIdx = $stringIndex[$value] ?? null;
+                    if ($stringIdx === null) {
                         $stringIdx = count($allStrings);
                         $allStrings[] = $value;
+                        $stringIndex[$value] = $stringIdx;
                     }
                     $xml .= "<c r=\"{$ref}\" t=\"s\"><v>{$stringIdx}</v></c>";
                 }
@@ -173,7 +212,11 @@ class XlsxRenderer extends AbstractRenderer
         $xml .= "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{$count}\" uniqueCount=\"{$count}\">";
 
         foreach ($strings as $s) {
-            $xml .= '<si><t>' . $this->escapeXml($s) . '</t></si>';
+            $text = $this->escapeXml($s);
+
+            // Without it a spreadsheet may drop the white space a text
+            // starts or ends with.
+            $xml .= ($text !== trim($text) ? '<si><t xml:space="preserve">' : '<si><t>') . $text . '</t></si>';
         }
 
         $xml .= '</sst>';
@@ -283,6 +326,6 @@ class XlsxRenderer extends AbstractRenderer
 
     private function escapeXml(string $text): string
     {
-        return htmlspecialchars($text, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        return Xml::escape($text);
     }
 }

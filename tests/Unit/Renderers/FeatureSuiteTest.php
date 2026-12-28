@@ -17,7 +17,7 @@ class FeatureSuiteTest extends TestCase
     use InflatesPdfStreams;
     private function docxDocumentXml(string $docx): string
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'pd_test_') . '.docx';
+        $tmp = sys_get_temp_dir() . '/' . uniqid('pd_test_', true) . '.docx';
         file_put_contents($tmp, $docx);
         $zip = new \ZipArchive();
         $zip->open($tmp);

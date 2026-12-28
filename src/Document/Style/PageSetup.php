@@ -68,8 +68,9 @@ final class PageSetup implements \JsonSerializable
 
     public function __construct(float $width = 595.28, float $height = 841.89)
     {
-        $this->width  = $width;
-        $this->height = $height;
+        $this->width       = $width;
+        $this->height      = $height;
+        $this->orientation = $width > $height ? self::ORIENTATION_LANDSCAPE : self::ORIENTATION_PORTRAIT;
     }
 
     /* -------------------------------------------------------------
@@ -100,12 +101,16 @@ final class PageSetup implements \JsonSerializable
 
     public function setSize(PageSize $size, string $orientation = self::ORIENTATION_PORTRAIT): static
     {
+        // The flag decides what landscape() and portrait() do: it must say
+        // what the dimensions are, whatever the string received.
         $this->size        = $size;
-        $this->orientation = $orientation;
+        $this->orientation = strtolower(trim($orientation)) === self::ORIENTATION_LANDSCAPE
+            ? self::ORIENTATION_LANDSCAPE
+            : self::ORIENTATION_PORTRAIT;
 
         [$w, $h] = $size->dimensions();
 
-        if ($orientation === self::ORIENTATION_LANDSCAPE) {
+        if ($this->orientation === self::ORIENTATION_LANDSCAPE) {
             $this->width  = $h;
             $this->height = $w;
         } else {

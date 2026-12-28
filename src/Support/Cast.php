@@ -55,15 +55,18 @@ final class Cast
 
     public static function asInt(mixed $value, int $default = 0): int
     {
-        if (is_int($value)) {
-            return $value;
+        if (is_string($value) && is_numeric($value)) {
+            $value = $value + 0;
         }
 
-        if (is_float($value) || is_bool($value)) {
+        if (is_int($value) || is_bool($value)) {
             return (int) $value;
         }
 
-        if (is_string($value) && is_numeric($value)) {
+        // Casting a float no integer can hold (infinite, out of range) gives
+        // an arbitrary integer, with a warning since PHP 8.5. PHP_INT_MIN is
+        // a power of two, hence exact as a float; PHP_INT_MAX is not.
+        if (is_float($value) && $value >= (float) PHP_INT_MIN && $value < -(float) PHP_INT_MIN) {
             return (int) $value;
         }
 

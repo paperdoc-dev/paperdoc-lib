@@ -24,13 +24,22 @@ use Paperdoc\Document\{
 };
 use Paperdoc\Document\Style\{PageSetup, RunningElement};
 use Paperdoc\Enum\{Alignment, VerticalAlignment};
-use Paperdoc\Support\TextDirection;
+use Paperdoc\Support\{Color, ImageSource, TextDirection};
 
 class HtmlRenderer extends AbstractRenderer
 {
     public function getFormat(): string { return 'html'; }
 
+    /** Schemes a link may use; a URL without a scheme is always accepted. */
+    private const LINK_SCHEMES = ['http', 'https', 'mailto', 'tel', 'ftp'];
+
+    /** Schemes an image may use, besides data:image/… */
+    private const IMAGE_SCHEMES = ['http', 'https'];
+
     private ?\Paperdoc\Support\TocResolver $tocResolver = null;
+
+    /** @var array<int|string, true> ids of headings and bookmarks already in the page */
+    private array $printedIds = [];
     private bool $autoHeadingIds = false;
     private ?\Paperdoc\Document\Style\Watermark $watermark = null;
     /** @var list<string> */
@@ -85,6 +94,7 @@ class HtmlRenderer extends AbstractRenderer
     public function render(DocumentInterface $document): string
     {
         $this->tocResolver = new \Paperdoc\Support\TocResolver($document);
+        $this->printedIds = [];
         $this->autoHeadingIds = false;
 
         foreach ($document->getSections() as $section) {
@@ -98,10 +108,10 @@ class HtmlRenderer extends AbstractRenderer
 
         $defaultStyle = $document->getDefaultTextStyle();
         $bodyStyle = sprintf(
-            'font-family:%s,sans-serif;font-size:%spt;color:%s;',
-            htmlspecialchars($defaultStyle->getFontFamily()),
+            'font-family:%s;font-size:%spt;color:%s;',
+            $this->cssFontFamily($defaultStyle->getFontFamily()),
             $defaultStyle->getFontSize(),
-            htmlspecialchars($defaultStyle->getColor()),
+            $this->cssColor($defaultStyle->getColor()) ?? '#000000',
         );
 
         $documentHeader = $document instanceof Document ? $document->getHeader() : null;
@@ -297,13 +307,13 @@ class HtmlRenderer extends AbstractRenderer
         if ($this->watermark !== null) {
             $html .= sprintf(
                 "<div class=\"paperdoc-watermark\" style=\"position:absolute;top:50%%;left:50%%;"
-                . "transform:translate(-50%%,-50%%) rotate(%.1fdeg);font-size:%.1fpt;font-weight:bold;"
-                . "font-family:%s,sans-serif;color:%s;opacity:%.2f;pointer-events:none;"
+                . "transform:translate(-50%%,-50%%) rotate(%.1Fdeg);font-size:%.1Fpt;font-weight:bold;"
+                . "font-family:%s;color:%s;opacity:%.2F;pointer-events:none;"
                 . "white-space:nowrap;user-select:none;z-index:0;\">%s</div>\n",
                 $this->watermark->getAngle(),
                 $this->watermark->getFontSize(),
-                htmlspecialchars($this->watermark->getFontFamily()),
-                htmlspecialchars($this->watermark->getColor()),
+                $this->cssFontFamily($this->watermark->getFontFamily()),
+                $this->cssColor($this->watermark->getColor()) ?? '#C8C8C8',
                 $this->watermark->getOpacity(),
                 htmlspecialchars($this->watermark->getText()),
             );
@@ -358,9 +368,9 @@ class HtmlRenderer extends AbstractRenderer
 
         $style    = $element->getStyle();
         $inlineParts = [];
-        $inlineParts[] = sprintf('font-family:%s,sans-serif', htmlspecialchars($style->getFontFamily()));
+        $inlineParts[] = 'font-family:' . $this->cssFontFamily($style->getFontFamily());
         $inlineParts[] = sprintf('font-size:%spt', $style->getFontSize());
-        $inlineParts[] = sprintf('color:%s', htmlspecialchars($style->getColor()));
+        $inlineParts[] = 'color:' . ($this->cssColor($style->getColor()) ?? '#000000');
 
         if ($style->isBold()) {
             $inlineParts[] = 'font-weight:bold';
@@ -369,7 +379,7 @@ class HtmlRenderer extends AbstractRenderer
             $inlineParts[] = 'font-style:italic';
         }
 
-        $inlineParts[] = sprintf('height:%.2fpt', $element->getHeight());
+        $inlineParts[] = sprintf('height:%.2Fpt', $element->getHeight());
 
         $inlineStyle = implode(';', $inlineParts);
 
@@ -388,28 +398,30 @@ class HtmlRenderer extends AbstractRenderer
         }
 
         $parts = [];
-        $parts[] = sprintf('width:%.2fpt', $setup->getWidth());
-        $parts[] = sprintf('height:%.2fpt', $setup->getHeight());
+        $parts[] = sprintf('width:%.2Fpt', $setup->getWidth());
+        $parts[] = sprintf('height:%.2Fpt', $setup->getHeight());
         $parts[] = sprintf(
-            'padding:%.2fpt %.2fpt %.2fpt %.2fpt',
+            'padding:%.2Fpt %.2Fpt %.2Fpt %.2Fpt',
             $setup->getPaddingTop(),
             $setup->getPaddingRight(),
             $setup->getPaddingBottom(),
             $setup->getPaddingLeft(),
         );
 
-        if ($setup->getBackgroundColor() !== null) {
-            $parts[] = sprintf('background-color:%s', htmlspecialchars($setup->getBackgroundColor()));
+        $backgroundColor = $this->cssColor($setup->getBackgroundColor());
+
+        if ($backgroundColor !== null) {
+            $parts[] = 'background-color:' . $backgroundColor;
         }
 
         if ($setup->getColumnCount() > 1) {
             $parts[] = sprintf('column-count:%d', $setup->getColumnCount());
-            $parts[] = sprintf('column-gap:%.2fpt', $setup->getColumnGap());
+            $parts[] = sprintf('column-gap:%.2Fpt', $setup->getColumnGap());
         }
 
         $bgImage = $setup->getBackgroundImage();
         if ($bgImage !== null) {
-            $url = $this->resolveImageUrl($bgImage);
+            $url = $this->backgroundUrl($bgImage);
 
             if ($url !== '') {
                 $parts[] = sprintf("background-image:url('%s')", $url);
@@ -417,9 +429,9 @@ class HtmlRenderer extends AbstractRenderer
                 // position and repeat. Sane defaults (cover/center/no-repeat)
                 // also live in the global stylesheet so any section without
                 // a PageSetup keeps its previous look.
-                $parts[] = sprintf('background-size:%s',     htmlspecialchars($this->cssBackgroundSize($setup->getBackgroundSize())));
-                $parts[] = sprintf('background-position:%s', htmlspecialchars($setup->getBackgroundPosition()));
-                $parts[] = sprintf('background-repeat:%s',   htmlspecialchars($setup->getBackgroundRepeat()));
+                $parts[] = 'background-size:' . $this->cssValue($this->cssBackgroundSize($setup->getBackgroundSize()), 'cover');
+                $parts[] = 'background-position:' . $this->cssValue($setup->getBackgroundPosition(), 'center center');
+                $parts[] = 'background-repeat:' . $this->cssValue($setup->getBackgroundRepeat(), 'no-repeat');
             }
         }
 
@@ -440,41 +452,140 @@ class HtmlRenderer extends AbstractRenderer
     }
 
     /**
-     * Résout une URL utilisable directement dans un attribut `url()` ou
-     * `src=""`. Les URLs absolues (http(s)://, data:, //) sont conservées
-     * telles quelles ; les chemins locaux sont encodés en data URI pour
-     * que le HTML reste portable et autonome.
+     * URL à placer dans `url('…')`, à l'intérieur d'un attribut `style`. Un
+     * fichier local est encodé en data URI pour que le HTML reste portable
+     * et autonome, à condition d'être une image (cf. ImageSource) ; toute
+     * autre source est conservée telle quelle si son schéma est admis.
+     *
+     * L'échappement HTML ne suffit pas ici : le navigateur décode `&#039;`
+     * avant de lire le CSS, et l'apostrophe fermerait la chaîne.
      */
-    private function resolveImageUrl(Image $image): string
+    private function backgroundUrl(Image $image): string
     {
-        if ($image->hasData()) {
-            $uri = $image->getDataUri();
-            if ($uri !== null) {
-                return $uri;
-            }
+        $embedded = $this->embeddedImageUri($image);
+
+        if ($embedded !== null) {
+            return $embedded;
         }
 
-        $src = $image->getSrc();
+        $bytes = ImageSource::read($image->getSrc());
 
-        if ($src === '') {
-            return '';
+        if ($bytes !== null) {
+            return 'data:' . ImageSource::mimeType($bytes) . ';base64,' . base64_encode($bytes);
         }
 
-        if (preg_match('#^(?:https?:|data:|//)#i', $src) === 1) {
-            return htmlspecialchars($src);
+        $url = $this->imageUrl($image->getSrc());
+
+        return htmlspecialchars(preg_replace_callback(
+            '/[\x00-\x1F\x7F"\'\\\\]/',
+            static fn (array $m): string => sprintf('\\%X ', ord($m[0])),
+            $url,
+        ) ?? '');
+    }
+
+    /**
+     * Data URI of the bytes an image carries. Their media type may come from
+     * the converted file: one that is not an image type is not repeated.
+     */
+    private function embeddedImageUri(Image $image): ?string
+    {
+        $data = $image->getData();
+
+        if ($data === null) {
+            return null;
         }
 
-        if (is_readable($src)) {
-            $data = @file_get_contents($src);
-            if ($data !== false) {
-                $info = @getimagesizefromstring($data);
-                $mime = is_array($info) ? $info['mime'] : 'application/octet-stream';
+        $mime = $image->getMimeType() ?? '';
 
-                return 'data:' . $mime . ';base64,' . base64_encode($data);
-            }
+        if (preg_match('#^image/[a-z0-9.+-]+$#iD', $mime) !== 1) {
+            $mime = ImageSource::mimeType($data);
         }
 
-        return htmlspecialchars($src);
+        return $mime === null ? null : 'data:' . $mime . ';base64,' . base64_encode($data);
+    }
+
+    /* -------------------------------------------------------------
+     | Values taken from the document
+     |
+     | The model accepts any string, and a converted file chooses it:
+     | escaping keeps a value inside its attribute, not inside its URL
+     | scheme or its CSS declaration. What these methods refuse is left
+     | out or replaced by a default; the rest is written unchanged.
+     |------------------------------------------------------------- */
+
+    /**
+     * Whether a URL is relative or uses one of the given schemes. The scheme
+     * is read as a browser does: leading control characters and spaces are
+     * skipped, tabs and line feeds ignored anywhere.
+     *
+     * @param list<string> $schemes
+     */
+    private function hasSafeScheme(string $url, array $schemes): bool
+    {
+        $url = str_replace(["\t", "\n", "\r"], '', ltrim($url, "\x00..\x20"));
+
+        return preg_match('/^([a-z][a-z0-9+.-]*):/i', $url, $m) !== 1
+            || in_array(strtolower($m[1]), $schemes, true);
+    }
+
+    /**
+     * An image source as written, '' when its scheme is refused.
+     */
+    private function imageUrl(string $src): string
+    {
+        $isSafe = $this->hasSafeScheme($src, self::IMAGE_SCHEMES)
+            || preg_match('#^\s*data:image/[a-z0-9.+-]+[;,]#i', $src) === 1;
+
+        return $isSafe ? $src : '';
+    }
+
+    /**
+     * Any colour CSS knows; null when the value is something else.
+     */
+    private function cssColor(?string $value): ?string
+    {
+        $value = trim($value ?? '');
+
+        // Color reads the notations every format shares, whatever the alpha
+        // channel holds: here the text itself is written, not what it means.
+        if (preg_match('/^[a-z0-9#%.,\/+\s()-]+$/iD', $value) !== 1) {
+            return null;
+        }
+
+        // CSS has more, all of them a keyword or a function without nested
+        // parentheses.
+        $isColor = Color::toHex($value) !== null
+            || preg_match('/^(?:[a-z]+|(?:hsla?|hwb|lab|lch|oklab|oklch|color|var)\([a-z0-9#%.,\/+\s-]*\))$/iD', $value) === 1;
+
+        return $isColor ? htmlspecialchars($value) : null;
+    }
+
+    /**
+     * A font stack ending with the generic family. A name is made of letters,
+     * digits and a few signs, bare or between quotes.
+     */
+    private function cssFontFamily(string $families): string
+    {
+        $stack = array_filter(
+            explode(',', $families),
+            static fn (string $name): bool => preg_match('/^\s*(["\']?)[\p{L}\p{N}_-][\p{L}\p{M}\p{N} _.+-]*\1\s*$/u', $name) === 1,
+        );
+
+        return htmlspecialchars(implode(',', [...$stack, 'sans-serif']));
+    }
+
+    /**
+     * Keywords, lengths, percentages, var() and the arithmetic functions,
+     * nested or not. No other function (url()…) and no comment gets in.
+     */
+    private function cssValue(string $value, string $default): string
+    {
+        $isSafe = preg_match(
+            '/^(?:(?<sum>(?<![\w-])(?:calc|min|max|clamp|var)?\((?:(?&sum)|[a-z0-9%.,+*\s-]|\/(?!\*))*+\))|[a-z0-9%.,+\s-])++$/iD',
+            $value,
+        ) === 1;
+
+        return $isSafe ? $value : $default;
     }
 
     private function renderBlock(DocumentElementInterface $element): string
@@ -532,7 +643,7 @@ class HtmlRenderer extends AbstractRenderer
      */
     private function renderHorizontalRule(HorizontalRule $rule): string
     {
-        $widthCss = is_string($rule->getWidth()) ? $rule->getWidth() : sprintf('%.2fpt', (float) $rule->getWidth());
+        $widthCss = is_string($rule->getWidth()) ? $rule->getWidth() : sprintf('%.2Fpt', (float) $rule->getWidth());
 
         $marginLeftRight = match ($rule->getAlignment()) {
             Alignment::LEFT   => 'margin-left:0;margin-right:auto',
@@ -542,10 +653,10 @@ class HtmlRenderer extends AbstractRenderer
         };
 
         $style = sprintf(
-            'border:none;border-top:%.2fpt solid %s;width:%s;margin-top:%.2fpt;margin-bottom:%.2fpt;%s',
+            'border:none;border-top:%.2Fpt solid %s;width:%s;margin-top:%.2Fpt;margin-bottom:%.2Fpt;%s',
             $rule->getThickness(),
-            htmlspecialchars($rule->getColor()),
-            htmlspecialchars($widthCss),
+            $this->cssColor($rule->getColor()) ?? '#999999',
+            $this->cssValue($widthCss, '100%'),
             $rule->getMarginTop(),
             $rule->getMarginBottom(),
             $marginLeftRight,
@@ -557,27 +668,29 @@ class HtmlRenderer extends AbstractRenderer
     private function renderTextZone(TextZone $zone): string
     {
         $parts = [];
-        $parts[] = sprintf('left:%.2fpt', $zone->getX());
-        $parts[] = sprintf('top:%.2fpt', $zone->getY());
-        $parts[] = sprintf('width:%.2fpt', $zone->getWidth());
-        $parts[] = sprintf('height:%.2fpt', $zone->getHeight());
+        $parts[] = sprintf('left:%.2Fpt', $zone->getX());
+        $parts[] = sprintf('top:%.2Fpt', $zone->getY());
+        $parts[] = sprintf('width:%.2Fpt', $zone->getWidth());
+        $parts[] = sprintf('height:%.2Fpt', $zone->getHeight());
 
         if ($zone->getPadding() > 0) {
-            $parts[] = sprintf('padding:%.2fpt', $zone->getPadding());
+            $parts[] = sprintf('padding:%.2Fpt', $zone->getPadding());
         }
 
-        if ($zone->getBackgroundColor() !== null) {
-            $parts[] = sprintf('background:%s', htmlspecialchars($zone->getBackgroundColor()));
+        $background = $this->cssColor($zone->getBackgroundColor());
+
+        if ($background !== null) {
+            $parts[] = 'background:' . $background;
             // Re-exposed as a CSS variable so the ellipsis pseudo-element
             // can mask the clipped text behind a matching background.
-            $parts[] = sprintf('--paperdoc-zone-bg:%s', htmlspecialchars($zone->getBackgroundColor()));
+            $parts[] = '--paperdoc-zone-bg:' . $background;
         }
 
         if ($zone->getBorderColor() !== null && $zone->getBorderWidth() > 0) {
             $parts[] = sprintf(
-                'border:%.2fpt solid %s',
+                'border:%.2Fpt solid %s',
                 $zone->getBorderWidth(),
-                htmlspecialchars($zone->getBorderColor()),
+                $this->cssColor($zone->getBorderColor()) ?? '#000000',
             );
         }
 
@@ -621,12 +734,12 @@ class HtmlRenderer extends AbstractRenderer
             $lineHeightPt = $fontSize * $lineSpacing;
             $clampLines   = $this->estimateLineClamp($zone);
 
-            $parts[] = sprintf('font-size:%.2fpt', $fontSize);
-            $parts[] = sprintf('line-height:%.2fpt', $lineHeightPt);
+            $parts[] = sprintf('font-size:%.2Fpt', $fontSize);
+            $parts[] = sprintf('line-height:%.2Fpt', $lineHeightPt);
 
             if ($runStyle !== null) {
-                $parts[] = sprintf('font-family:%s,sans-serif', htmlspecialchars($runStyle->getFontFamily()));
-                $parts[] = sprintf('color:%s', htmlspecialchars($runStyle->getColor()));
+                $parts[] = 'font-family:' . $this->cssFontFamily($runStyle->getFontFamily());
+                $parts[] = 'color:' . ($this->cssColor($runStyle->getColor()) ?? '#000000');
                 if ($runStyle->isBold()) {
                     $parts[] = 'font-weight:bold';
                 }
@@ -640,7 +753,7 @@ class HtmlRenderer extends AbstractRenderer
 
         if ($isClamped) {
             $maxHeightPt  = $clampLines * $lineHeightPt;
-            $clampStyle   = sprintf('max-height:%.2fpt;--paperdoc-clamp-h:%.2fpt', $maxHeightPt, $maxHeightPt);
+            $clampStyle   = sprintf('max-height:%.2Fpt;--paperdoc-clamp-h:%.2Fpt', $maxHeightPt, $maxHeightPt);
             $innerContent = $this->renderTextZoneInline($zone);
 
             return sprintf(
@@ -682,10 +795,7 @@ class HtmlRenderer extends AbstractRenderer
         $out = '';
 
         foreach ($zone->getParagraphs() as $paragraph) {
-            $runs = '';
-            foreach ($paragraph->getRuns() as $run) {
-                $runs .= $this->renderTextRun($run);
-            }
+            $runs = $this->renderRuns($paragraph->getRuns());
 
             if ($runs === '') {
                 continue;
@@ -696,7 +806,7 @@ class HtmlRenderer extends AbstractRenderer
             $cssParts = ['margin:0', 'text-align:' . $align];
 
             if ($style !== null && abs($style->getFirstLineIndent()) > 1e-4) {
-                $cssParts[] = sprintf('text-indent:%.2fpt', $style->getFirstLineIndent());
+                $cssParts[] = sprintf('text-indent:%.2Fpt', $style->getFirstLineIndent());
             }
 
             $out .= sprintf(
@@ -784,12 +894,9 @@ class HtmlRenderer extends AbstractRenderer
         $id = $heading->getId() !== ''
             ? $heading->getId()
             : ($this->autoHeadingIds ? ($this->tocResolver?->anchorFor($heading) ?? '') : '');
-        $idAttr = $id !== '' ? sprintf(' id="%s"', htmlspecialchars($id)) : '';
+        $idAttr = $this->idAttribute($id);
 
-        $content = '';
-        foreach ($heading->getRuns() as $run) {
-            $content .= $this->renderTextRun($run);
-        }
+        $content = $this->renderRuns($heading->getRuns());
 
         return "<h{$level}{$idAttr}>{$content}</h{$level}>\n";
     }
@@ -816,10 +923,7 @@ class HtmlRenderer extends AbstractRenderer
 
     private function renderListItem(ListItem $item): string
     {
-        $content = '';
-        foreach ($item->getRuns() as $run) {
-            $content .= $this->renderTextRun($run);
-        }
+        $content = $this->renderRuns($item->getRuns());
 
         $childHtml = '';
         foreach ($item->getBlocks() as $child) {
@@ -853,10 +957,22 @@ class HtmlRenderer extends AbstractRenderer
 
     private function renderBookmark(Bookmark $bookmark): string
     {
-        return sprintf(
-            "<a id=\"%s\" class=\"paperdoc-bookmark\"></a>\n",
-            htmlspecialchars($bookmark->getId()),
-        );
+        return sprintf("<a%s class=\"paperdoc-bookmark\"></a>\n", $this->idAttribute($bookmark->getId()));
+    }
+
+    /**
+     * An id names one element of a page: when the same heading is added
+     * twice, the links go to the first copy, which alone carries it.
+     */
+    private function idAttribute(string $id): string
+    {
+        if ($id === '' || isset($this->printedIds[$id])) {
+            return '';
+        }
+
+        $this->printedIds[$id] = true;
+
+        return sprintf(' id="%s"', htmlspecialchars($id));
     }
 
     private function renderParagraph(Paragraph $paragraph): string
@@ -878,54 +994,80 @@ class HtmlRenderer extends AbstractRenderer
             }
 
             if ($style->getLineSpacing() !== 1.0) {
-                $parts[] = sprintf('line-height:%.2f', $style->getLineSpacing());
+                $parts[] = sprintf('line-height:%.2F', $style->getLineSpacing());
             }
 
             // First-line indent (CSS text-indent). Negative values are
             // supported and produce a hanging indent. Skip when zero
             // so we don't pollute every paragraph's style attribute.
             if (abs($style->getFirstLineIndent()) > 1e-4) {
-                $parts[] = sprintf('text-indent:%.2fpt', $style->getFirstLineIndent());
+                $parts[] = sprintf('text-indent:%.2Fpt', $style->getFirstLineIndent());
             }
 
             $css = ' style="' . implode(';', $parts) . '"';
         }
 
-        $content = '';
-
-        foreach ($paragraph->getRuns() as $run) {
-            $content .= $this->renderTextRun($run);
-        }
+        $content = $this->renderRuns($paragraph->getRuns());
 
         if ($headingLevel !== null && $headingLevel >= 1 && $headingLevel <= 6) {
             $tag = 'h' . $headingLevel;
+            $id = $this->autoHeadingIds ? ($this->tocResolver?->anchorFor($paragraph) ?? '') : '';
+            $idAttr = $this->idAttribute($id);
 
-            return "<{$tag}{$css}>{$content}</{$tag}>\n";
+            return "<{$tag}{$idAttr}{$css}>{$content}</{$tag}>\n";
         }
 
         return "<p{$css}>{$content}</p>\n";
     }
 
-    private function renderTextRun(TextRun $run): string
+    /**
+     * Browsers show neither a blank that starts a line or follows another
+     * one, nor a tab: a run that has some (code, columns aligned with
+     * spaces…) asks for them to be kept. What ends a run counts for the next.
+     *
+     * @param iterable<TextRun> $runs the runs of a paragraph, from its start
+     */
+    private function renderRuns(iterable $runs): string
     {
-        $text = htmlspecialchars($run->getText());
+        $html     = '';
+        $previous = "\n";
+
+        foreach ($runs as $run) {
+            $text     = $previous . $run->getText();
+            $html    .= $this->renderTextRun($run, preg_match('/\t|[ \r\n] /', $text) === 1);
+            $previous = substr($text, -1);
+        }
+
+        return $html;
+    }
+
+    private function renderTextRun(TextRun $run, bool $keepBlanks): string
+    {
+        // "\n" is the line break of the model (<br>, <w:br/>…). The line feed
+        // after <br> is for the reader of the source, and would show here.
+        $break = $keepBlanks ? '<br>' : "<br>\n";
+        $text = strtr(htmlspecialchars($run->getText()), ["\r\n" => $break, "\r" => $break, "\n" => $break]);
         $style = $run->getStyle();
         $link = $run->getLink();
         $footnoteMarker = '';
+
+        if ($link !== null && ! $this->hasSafeScheme($link->getHref(), self::LINK_SCHEMES)) {
+            $link = null;
+        }
 
         if ($run->getFootnote() !== null) {
             $footnoteMarker = $this->registerFootnoteMarker($run->getFootnote()->getText());
         }
 
-        if ($style === null && $link === null) {
+        if ($style === null && $link === null && ! $keepBlanks) {
             return $text . $footnoteMarker;
         }
 
         $parts = [];
         if ($style) {
-            $parts[] = sprintf('font-family:%s,sans-serif', htmlspecialchars($style->getFontFamily()));
+            $parts[] = 'font-family:' . $this->cssFontFamily($style->getFontFamily());
             $parts[] = sprintf('font-size:%spt', $style->getFontSize());
-            $parts[] = sprintf('color:%s', htmlspecialchars($style->getColor()));
+            $parts[] = 'color:' . ($this->cssColor($style->getColor()) ?? '#000000');
 
             if ($style->isBold()) {
                 $parts[] = 'font-weight:bold';
@@ -943,15 +1085,21 @@ class HtmlRenderer extends AbstractRenderer
                 $parts[] = 'text-decoration:' . implode(' ', $decorations);
             }
 
-            if ($style->getHighlight() !== null) {
-                $parts[] = sprintf('background-color:%s', htmlspecialchars($style->getHighlight()));
+            $highlight = $this->cssColor($style->getHighlight());
+
+            if ($highlight !== null) {
+                $parts[] = 'background-color:' . $highlight;
             }
 
             // letter-spacing (v0.8.0). Same units as the rest of the
             // library (points). Skip when zero to avoid noisy markup.
             if (abs($style->getLetterSpacing()) > 1e-4) {
-                $parts[] = sprintf('letter-spacing:%.2fpt', $style->getLetterSpacing());
+                $parts[] = sprintf('letter-spacing:%.2Fpt', $style->getLetterSpacing());
             }
+        }
+
+        if ($keepBlanks) {
+            $parts[] = 'white-space:pre-wrap';
         }
 
         $css = implode(';', $parts);
@@ -1015,7 +1163,7 @@ class HtmlRenderer extends AbstractRenderer
 
         if ($style) {
             $parts = [];
-            $parts[] = sprintf('border-color:%s', htmlspecialchars($style->getBorderColor()));
+            $parts[] = 'border-color:' . ($this->cssColor($style->getBorderColor()) ?? '#000000');
 
             if ($style->getBorderWidth() > 0) {
                 $parts[] = sprintf('border-width:%spx', $style->getBorderWidth());
@@ -1028,25 +1176,29 @@ class HtmlRenderer extends AbstractRenderer
             }
 
             $css = ' style="' . implode(';', $parts) . '"';
-            $headerBg = $style->getHeaderBg();
-            $stripedBg = $style->getStripedBg();
+            $headerBg = $this->cssColor($style->getHeaderBg());
+            $stripedBg = $this->cssColor($style->getStripedBg());
         }
 
-        $html = "<table{$css}>\n";
-        $headerDone = false;
+        // Only the header rows at the top make the <thead>: browsers lay it
+        // out above every other row. One further down is a row of the body.
+        $rows = array_values($table->getRows());
+        $headRows = 0;
+
+        while (isset($rows[$headRows]) && $rows[$headRows]->isHeader()) {
+            $headRows++;
+        }
+
+        $html = "<table{$css}>\n" . ($headRows > 0 ? "<thead>\n" : '');
         $dataRowIndex = 0;
 
-        foreach ($table->getRows() as $row) {
-            if ($row->isHeader() && ! $headerDone) {
-                $html .= "<thead>\n";
-            }
-
+        foreach ($rows as $rowIndex => $row) {
             $rowStyle = '';
 
             if ($row->isHeader() && $headerBg !== null) {
-                $rowStyle = sprintf(' style="background:%s"', htmlspecialchars($headerBg));
+                $rowStyle = sprintf(' style="background:%s"', $headerBg);
             } elseif (! $row->isHeader() && $stripedBg !== null && $dataRowIndex % 2 === 1) {
-                $rowStyle = sprintf(' style="background:%s"', htmlspecialchars($stripedBg));
+                $rowStyle = sprintf(' style="background:%s"', $stripedBg);
             }
 
             $html .= "<tr{$rowStyle}>";
@@ -1064,12 +1216,13 @@ class HtmlRenderer extends AbstractRenderer
                 }
 
                 $content = '';
+                $paragraphs = array_filter($cell->getElements(), static fn ($el): bool => $el instanceof Paragraph);
 
                 foreach ($cell->getElements() as $el) {
-                    // Paragraphs render inline so single-line cells stay
-                    // visually compact (no <p> wrapper inside <td>).
-                    if ($el instanceof Paragraph) {
-                        $content .= $this->renderParagraphInline($el);
+                    // A lone paragraph renders inline so single-line cells
+                    // stay visually compact (no <p> wrapper inside <td>).
+                    if ($el instanceof Paragraph && count($paragraphs) === 1) {
+                        $content .= $this->renderRuns($el->getRuns());
                         continue;
                     }
 
@@ -1083,15 +1236,16 @@ class HtmlRenderer extends AbstractRenderer
 
             $html .= "</tr>\n";
 
-            if ($row->isHeader()) {
+            if ($rowIndex === $headRows - 1) {
                 $html .= "</thead>\n<tbody>\n";
-                $headerDone = true;
-            } else {
+            }
+
+            if (! $row->isHeader()) {
                 $dataRowIndex++;
             }
         }
 
-        if ($headerDone) {
+        if ($headRows > 0) {
             $html .= "</tbody>\n";
         }
 
@@ -1100,24 +1254,9 @@ class HtmlRenderer extends AbstractRenderer
         return $html;
     }
 
-    private function renderParagraphInline(Paragraph $paragraph): string
-    {
-        $content = '';
-
-        foreach ($paragraph->getRuns() as $run) {
-            $content .= $this->renderTextRun($run);
-        }
-
-        return $content;
-    }
-
     private function renderImage(Image $image): string
     {
-        $src = $image->hasData()
-            ? ($image->getDataUri() ?? $image->getSrc())
-            : $image->getSrc();
-
-        $src = htmlspecialchars($src);
+        $src = htmlspecialchars($this->embeddedImageUri($image) ?? $this->imageUrl($image->getSrc()));
         $alt = htmlspecialchars($image->getAlt());
 
         $attrs = "src=\"{$src}\" alt=\"{$alt}\"";

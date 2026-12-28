@@ -50,6 +50,7 @@
 |---|---|---|
 | illuminate/support | ^11.0 \| ^12.0 | Laravel integration (ServiceProvider, Facade) |
 | ext-curl | * | Preferred HTTP transport for the built-in LLM providers (PHP streams fallback otherwise) |
+| ext-gd | * | Thumbnails, and images other than JPEG in PDF output |
 
 ---
 
@@ -193,6 +194,11 @@ build documents where every page has a different size and background.
 Add a global `RunningElement` to the `Document` to draw a header/footer
 on every page.
 
+> DOCX output has one page size for the whole document: that of the first
+> section which sets one, US Letter otherwise, with 1-inch margins. Page
+> padding and backgrounds are not written, and the text of a `TextZone`
+> joins the text flow.
+
 ### Configure a page
 
 ```php
@@ -288,8 +294,9 @@ $page->setPageSetup(
 | `BG_SIZE_AUTO`       | `auto`         | Image at its natural size, centred, clipped if larger than the page           |
 | `BG_SIZE_STRETCH`    | `100% 100%`    | Stretches to fill the page; aspect ratio is **not** preserved (legacy mode)   |
 
-Any other CSS-valid string (`'50% auto'`, `'300pt 200pt'`, …) is
-accepted as-is in HTML output.
+HTML output also accepts CSS keywords, lengths, percentages and
+`calc()` / `min()` / `max()` / `clamp()` / `var()` (`'50% auto'`,
+`'300pt 200pt'`, …). Anything else is replaced by `cover`.
 
 ### Place text precisely with `TextZone`
 
@@ -413,20 +420,21 @@ on the last page might want a different label. Sections can override
 or suppress the document-level running elements:
 
 ```php
+use Paperdoc\Document\Section;
 use Paperdoc\Document\Style\RunningElement;
 
 // Document-level: every page gets this footer by default.
 $doc->setFooter(RunningElement::make('Page {page} / {pages}'));
 
 // Cover page: NO footer at all.
-$cover = $doc->openSection('cover')->hideFooter();
+$cover = $doc->openSection(Section::make('cover'))->hideFooter();
 
 // Body pages: inherit the document footer.
-$body = $doc->openSection('body');
+$body = $doc->openSection(Section::make('body'));
 // (nothing to do — automatic fallback)
 
 // Colophon: per-section override.
-$colophon = $doc->openSection('colophon')
+$colophon = $doc->openSection(Section::make('colophon'))
     ->setFooter(RunningElement::make('— Fin —'));
 ```
 
@@ -450,13 +458,13 @@ you can centre or bottom-anchor the content :
 ```php
 use Paperdoc\Enum\VerticalAlignment;
 
-$opener = $doc->openSection('chapter-1-opener')
+$opener = $doc->openSection(Section::make('chapter-1-opener'))
     ->setPageSize(PageSize::A5)
     ->setVerticalAlignment(VerticalAlignment::CENTER);
 $opener->addText('CHAPITRE 1', TextStyle::make()->setFontSize(10)->setColor('#888'));
 $opener->addText('Le Signal sur le Balcon', TextStyle::make()->setFontSize(28)->setBold());
 
-$colophon = $doc->openSection('colophon')
+$colophon = $doc->openSection(Section::make('colophon'))
     ->setVerticalAlignment(VerticalAlignment::BOTTOM);
 $colophon->addText('© 2026 — All rights reserved.');
 ```
@@ -483,7 +491,7 @@ for a frontispiece title that should sit ~110pt from the top — the
 new per-side shortcuts are clearer :
 
 ```php
-$frontispiece = $doc->openSection('frontispiece')
+$frontispiece = $doc->openSection(Section::make('frontispiece'))
     ->setPageSize(PageSize::A5)
     ->setPagePaddingTop(110.0)
     ->setPagePaddingBottom(60.0);
@@ -604,19 +612,26 @@ Every element of the document model is natively rendered by **all four** core re
 |--------------------|---------------------------------------------------------|------------------------------------------------|---------------------------------------|-----------------------------------|
 | `Heading` (1–6)    | `<w:pStyle w:val="HeadingN"/>` + bookmark anchor        | typed font sizes (24/20/16/14/13/12 pt) + navy | `<h1>`…`<h6>` with `id`               | `#`…`######`, optional `{#id}`    |
 | `Paragraph`        | `<w:p>` + run styling                                   | wrapped text + inline run styles               | `<p>` + inline `<span>`               | plain text + emphasis             |
-| `ListBlock`        | `<w:numPr>` + `word/numbering.xml`, nested `<w:ilvl>`   | `•` / `1.` markers, depth-based indent         | `<ul>` / `<ol start="N">`, nested     | `-` / `1.`, two-space indent      |
+| `ListBlock`        | `<w:numPr>` + `word/numbering.xml`, nested `<w:ilvl>`   | `•` / `1.` markers, depth-based indent         | `<ul>` / `<ol start="N">`, nested     | `-` / `1.`, children indented to the item's text |
 | `Blockquote`       | `<w:pStyle w:val="Quote"/>` + indent                    | indented italic muted-grey                     | `<blockquote>` (nested children)      | `> ` prefixed lines               |
 | `CodeBlock`        | `<w:pStyle w:val="Code"/>` + Consolas + `<w:br/>`       | Courier, dedicated spacing                     | `<pre><code class="language-…">`      | fenced ` ```lang ` block          |
 | `Bookmark`         | `<w:bookmarkStart/>` / `<w:bookmarkEnd/>`               | named destination — internal link target *(v1.0.0)* | `<a id="…" class="paperdoc-bookmark">`| inline `<a id="…"></a>`           |
 | `TextLink`         | `<w:hyperlink>` (external rels + `w:anchor` + tooltip)  | clickable Link annotation (URI / GoTo) *(v1.0.0)* | `<a href>` with safe `target/rel`     | safe `[label](url "title")`       |
-| `Image`            | `<w:drawing>` + `word/media/imageN.ext` rel             | XObject DCT (JPEG/PNG/GIF via GD re-encode)    | `<img src>` or `data:` URI            | `![alt](path)` or `data:` URI     |
-| `Table`            | `<w:tbl>` with header rows + `gridSpan`                 | drawn cells with header bg                     | `<table>` + striped rows              | `\|` rows                         |
+| `Image`            | `<w:drawing>` + `word/media/imageN.ext` rel             | XObject DCT (JPEG copied, PNG/GIF/WebP via GD) | `<img src>` or `data:` URI            | `![alt](path)` or `data:` URI     |
+| `Table`            | `<w:tbl>` with header rows + `gridSpan`                 | drawn cells with header bg, `colspan` / `rowspan` | `<table>` + striped rows              | `\|` rows                         |
+| `TextZone`         | its paragraphs, in the text flow                        | positioned and clipped box                     | positioned `<div>`                    | its paragraphs                    |
 | `PageBreak`        | `<w:br w:type="page"/>`                                 | `newPage()`                                    | `.page-break` divider                 | blank line                        |
 | `HorizontalRule` | bordered empty `<w:p>` (`<w:pBdr>`)            | stroked PDF line                               | `<hr>` with inline CSS                | `---` thematic break              |
 | `Metadata`         | `docProps/core.xml`                                     | full `/Info` dict *(v1.0.0)*                   | `<head>` meta + `lang` + `dir`        | YAML frontmatter *(v1.0.0)*       |
 | `Heading` → outline | (outline levels via `pStyle`)                          | `/Outlines` bookmarks panel *(v1.0.0)*         | `id` anchors                          | `{#id}` anchors                   |
 
-Both `Image::make($path)` (on-disk) and `Image::fromData($bytes, $mimeType)` (in-memory) are accepted everywhere; HTML and Markdown automatically inline embedded images as `data:` URIs, DOCX writes them to `word/media/`, and PDF embeds them as DCT XObjects (re-encoding GIF/PNG/WebP through GD when needed).
+Both `Image::make($path)` (on-disk) and `Image::fromData($bytes, $mimeType)` (in-memory) are accepted everywhere; HTML and Markdown automatically inline embedded images as `data:` URIs, DOCX writes them to `word/media/`, and PDF embeds them as DCT XObjects (a JPEG is copied without its metadata, GIF/PNG/WebP are converted through GD).
+
+### CSV and Excel 97–2003
+
+- **Reading CSV.** The delimiter is detected from the first rows (comma, semicolon, tab or pipe; a `.tsv` file is always split by tabs) and the encoding from the content (UTF-8, UTF-16 with a byte order mark, Windows-1252 otherwise). A comma file whose first rows have different numbers of cells but the same number of semicolons is read as a semicolon file: call `(new CsvParser())->setDelimiter(',')` when that can happen.
+- **Long CSV files.** Only the first 10 000 rows are read by default. The metadata `csv_truncated` and `csv_max_rows` tell when rows were left out; `CsvParser::setMaxRows()` changes the limit, `null` removes it.
+- **Writing XLS.** The format holds 65 536 rows and 256 columns per sheet, and 32 767 characters per cell: beyond that, `XlsRenderer` raises a `RendererException` instead of writing a damaged file. XLSX has no such limit in practice.
 
 ---
 
@@ -692,25 +707,64 @@ ArabicShaper::shape($text);               // contextual presentation forms
 
 ## Typed Exceptions
 
-All library errors extend a single base so consumers can catch them uniformly:
+Runtime failures extend a single base so consumers can catch them uniformly:
 
 | Exception | Thrown when… |
 |---|---|
-| `Paperdoc\Exceptions\PaperdocException` | Base (extends `RuntimeException`) |
-| `Paperdoc\Exceptions\ParserException` | A parser cannot read/decode a file (`::forFile($path, $reason, $previous)`) |
-| `Paperdoc\Exceptions\RendererException` | A renderer cannot serialise a document (`::forFormat($fmt, $reason, $previous)`) |
-| `Paperdoc\Exceptions\UnsupportedFormatException` | Unknown format or extension (`::forFormat()` / `::forExtension()`) |
-| `Paperdoc\Exceptions\InvalidDocumentException` | Document is used in an invalid state (e.g. invalid heading level) |
+| `Paperdoc\Exceptions\PaperdocException` | Base (extends `RuntimeException`). Also thrown as-is by OCR and thumbnail failures. |
+| `Paperdoc\Exceptions\ParserException` | A parser cannot read or decode a file: missing or unreadable file, wrong signature, damaged or unsupported content |
+| `Paperdoc\Exceptions\RendererException` | A renderer cannot serialise or write a document (unwritable destination, archive or font error) |
+| `Paperdoc\Exceptions\InvalidDocumentException` | Document is used in an invalid state (e.g. invalid heading level), or a JSON payload given to `openJson()` / `fromJson()` / `fromArray()` is malformed |
 | `Paperdoc\Exceptions\LlmException` | An LLM provider request fails (transport, HTTP error, unusable response) |
 
 ```php
+use Paperdoc\Exceptions\ParserException;
 use Paperdoc\Exceptions\PaperdocException;
 
 try {
     $doc = Paperdoc::open('report.docx');
+} catch (ParserException $e) {
+    // The file could not be read. $e->getPrevious() holds the underlying
+    // error when the content itself was at fault.
 } catch (PaperdocException $e) {
-    // Any Paperdoc error ends up here.
+    // Any other Paperdoc runtime error.
 }
+```
+
+**A damaged file never surfaces as a native PHP error.** The built-in parsers read bytes they do not control; whatever they did not anticipate (`TypeError`, `ValueError`, a warning promoted to `ErrorException` by the host framework…) is reported as a `ParserException` whose `getPrevious()` is the original error.
+
+**Asking for a format Paperdoc does not know is a usage error, not a runtime failure**: an unknown format or file extension raises PHP's `\InvalidArgumentException` (from `Paperdoc::open()`, `create()`, `save()`, `renderAs()` and `Format::fromExtension()`), as do out-of-range arguments passed to the document model. `Paperdoc\Exceptions\UnsupportedFormatException` exists but is not thrown by the current major version.
+
+---
+
+## Untrusted input
+
+Two limits always apply when a document was written by someone else:
+
+- **Parsers** never load an XML part of a DOCX, XLSX or PPTX package that declares a `DOCTYPE` (entity expansion, external entities), and refuse an archive entry that inflates to more than 256 MiB or than the memory left. When the document cannot be read without it, the result is a `ParserException`. One exception: a worksheet of an XLSX file that inflates to more than 50 MiB is left out of the document without an exception.
+- **Renderers** only read image sources that are regular local files of at most 64 MiB **and really are images**, judged by their content: `![logo](/var/www/.env)` embeds nothing, and a remote URL is never fetched. A source that is refused is treated as a missing image.
+
+By default an image is still read from anywhere PHP can read. When you convert documents you did not write, confine the lookups to one directory, and lower the limits to what you expect:
+
+```php
+use Paperdoc\Support\{Archive, ImageSource};
+
+ImageSource::confineTo('/srv/uploads/images');   // image files elsewhere are treated as missing
+ImageSource::setMaxBytes(5 * 1024 * 1024);       // largest image file read
+ImageSource::setMaxPixels(25_000_000);           // largest picture decoded (width × height)
+Archive::setMaxEntryBytes(50 * 1024 * 1024);     // largest entry of a DOCX / XLSX / PPTX, once inflated
+```
+
+These settings are static: they hold for the whole PHP process, so set them once at bootstrap.
+
+PHP's `memory_limit` does not count the memory libxml uses to load XML: a DOCX, XLSX or PPTX part made of tiny elements can take twenty times its size there. When memory matters, lower `Archive::setMaxEntryBytes()` and limit the memory of the process itself.
+
+Text is written to CSV as it is, and a spreadsheet application runs a cell starting with `=`, `+`, `-` or `@` as a formula. Neutralising those cells changes the data, so it is opt-in:
+
+```php
+use Paperdoc\Renderers\CsvRenderer;
+
+(new CsvRenderer())->setEscapeFormulas()->save($doc, 'output/export.csv');
 ```
 
 ---
@@ -734,7 +788,7 @@ $section->addText('See chapter 2', null, TextLink::make('', 'chap-2'));
 $section->addElement(Heading::make('Chapter 2', 1, 'chap-2'));
 ```
 
-Headings also feed the **PDF outline** (the "bookmarks" side panel): every `Heading` becomes a navigable outline entry, nested by level, and the document opens with the panel visible (`/PageMode /UseOutlines`).
+Headings also feed the **PDF outline** (the "bookmarks" side panel): every `Heading`, and every paragraph with a heading level (`Section::addHeading()`, headings read from a file), becomes a navigable outline entry, nested by level, and the document opens with the panel visible (`/PageMode /UseOutlines`).
 
 ---
 
@@ -761,6 +815,14 @@ $section->addText('à retenir', TextStyle::make()->setHighlight('#FFF3B0'));
 $html = DocumentManager::convertString("# Titre\n\nCorps.", 'md', 'html');
 $doc  = DocumentManager::openString($csvContent, Format::CSV);
 ```
+
+A file whose name does not tell its format (an upload, a storage object) is opened with the `format` option:
+
+```php
+$doc = DocumentManager::open($_FILES['document']['tmp_name'], ['format' => 'pdf']);
+```
+
+Such a name is still used in one place: a document without a title of its own is usually titled after its file. Call `setTitle()` with the original name.
 
 ### Add a link programmatically
 
@@ -817,7 +879,9 @@ Publish the config (Laravel):
 php artisan vendor:publish --tag=paperdoc-config
 ```
 
-This creates `config/paperdoc.php` where you can set the default format, text styles, storage paths, and AI/OCR settings.
+This creates `config/paperdoc.php`, which holds the OCR and LLM settings. Everything about the output itself — page size, margins, fonts, separators… — is set on the document, its sections and styles, or on the renderer.
+
+OCR needs [Tesseract](https://github.com/tesseract-ocr/tesseract) on the host and is skipped without it. By default (`'enabled' => 'auto'`) it only reads sections made of pictures with at most 60 characters of text, such as a page number: the recognised text then replaces the whole section. A section that holds more text, a table, a list, a heading, a quotation or code is left alone, and so is one where paragraphs make up `min_text_ratio` (10 %) or more of the elements. Pass `['ocr' => true]` or `['ocr' => false]` to `open()` and `convert()` to decide for one document.
 
 ---
 

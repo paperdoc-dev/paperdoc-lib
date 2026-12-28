@@ -5,12 +5,17 @@ declare(strict_types=1);
 namespace Paperdoc\Support;
 
 use Paperdoc\Document\Image;
+use Paperdoc\Enum\Format;
+use Paperdoc\Exceptions\PaperdocException;
+use Paperdoc\Exceptions\ParserException;
+use Paperdoc\Ocr\ProcessPool;
+use Paperdoc\Support\Ole2\Ole2Reader;
 
 /**
  * Generates thumbnail previews from documents and files.
  *
  * Pipeline (per format):
- *   1. Image (jpg, png, gif, webp, bmp, tiff, svg) → GD resize
+ *   1. Image (jpg, png, gif, webp, bmp) → GD resize; tiff → Imagick
  *   2. PDF → Imagick → Ghostscript → native text/image + GD (real rendering first for correct fonts)
  *   3. OOXML (docx, xlsx, pptx) → LibreOffice → embedded thumbnail → GD content render
  *   4. CSV/TSV → LibreOffice → native grid preview (GD)
@@ -22,29 +27,117 @@ final class ThumbnailGenerator
     public const DEFAULT_HEIGHT = 300;
     public const DEFAULT_QUALITY = 85;
 
-    private const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'svg'];
+    /** Seconds a converter is given. LibreOffice needs 10 to 20 for a short document. */
+    public const DEFAULT_TIMEOUT = 120;
+
+    private const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'tif'];
 
     private const OOXML_EXTENSIONS = ['docx', 'xlsx', 'pptx'];
 
-    private const OFFICE_EXTENSIONS = [
-        'doc',
-        'docx',
-        'xls',
-        'xlsx',
-        'ppt',
-        'pptx',
-        'odt',
-        'ods',
-        'odp',
-        'odg',
-        'rtf',
-        'txt',
-        'html',
-        'htm',
-        'csv',
-        'tsv',
-        'md',
-        'markdown',
+    /**
+     * Import filter LibreOffice is told to use for each extension. Left to
+     * itself it looks at the content, and opens as a web page, with all that
+     * a page can refer to, whatever starts like HTML.
+     */
+    private const LIBREOFFICE_FILTERS = [
+        'doc' => 'MS Word 97',
+        'docx' => 'MS Word 2007 XML',
+        'xls' => 'MS Excel 97',
+        'xlsx' => 'Calc MS Excel 2007 XML',
+        'ppt' => 'MS PowerPoint 97',
+        'pptx' => 'Impress MS PowerPoint 2007 XML',
+        'odt' => 'writer8',
+        'ods' => 'calc8',
+        'odp' => 'impress8',
+        'odg' => 'draw8',
+        'rtf' => 'Rich Text Format',
+        'txt' => 'Text',
+        // Not "HTML", its web layout: the first paragraph is missing from the PDF.
+        'html' => 'HTML (StarWriter)',
+        'htm' => 'HTML (StarWriter)',
+        'csv' => 'Text - txt - csv (StarCalc)',
+        'tsv' => 'Text - txt - csv (StarCalc)',
+        'md' => 'Text',
+        'markdown' => 'Text',
+    ];
+
+    /** For the .doc files of Word 6 and 95, which the filter of Word 97 does not read. */
+    private const LIBREOFFICE_WORD_95_FILTER = 'MS WinWord 6.0';
+
+    /** Largest .doc file read to know which one it is: more than files of that time take. */
+    private const WORD_95_MAX_BYTES = 33_554_432;
+
+    /** Character sets of the CSV import of LibreOffice, by their number. */
+    private const LIBREOFFICE_CHARSETS = [
+        'UTF-8' => 76,
+        'UTF-16LE' => 65535,
+        'UTF-16BE' => 65535,
+        'Windows-1252' => 1,
+    ];
+
+    /**
+     * Settings of the LibreOffice profile a document is converted with.
+     *
+     * A document can refer to an image, a style sheet or another document
+     * by its URL, and LibreOffice fetches it while it converts: a request
+     * sent from the server to a host the author of the file chose. There is
+     * no switch for the network, so everything is sent to a proxy that does
+     * not exist (port 9 of the loopback interface).
+     *
+     * References to the files of the server are another matter. Links are
+     * refused, but several ways to refer to an image ignore that setting:
+     * {@see libreOfficeSource()} takes them out of the document. The import
+     * of SVG is disabled for the same reason: a picture in that format can
+     * include a file by its path, whatever the document it is embedded in.
+     */
+    private const LIBREOFFICE_SETTINGS = <<<'XML'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <oor:items xmlns:oor="http://openoffice.org/2001/registry">
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetProxyType" oor:op="fuse"><value>2</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetNoProxy" oor:op="fuse"><value></value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyPort" oor:op="fuse"><value>9</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyPort" oor:op="fuse"><value>9</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetFTPProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+        <item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetFTPProxyPort" oor:op="fuse"><value>9</value></prop></item>
+        <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+        <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+        <item oor:path="/org.openoffice.TypeDetection.GraphicFilter/Filters/org.openoffice.TypeDetection.GraphicFilter:Filter['svg_Import']"><prop oor:name="FormatName" oor:op="fuse"><value>none</value></prop></item>
+        </oor:items>
+        XML;
+
+    /**
+     * How much of a package is checked before it is converted, all parts
+     * together: relationships are loaded as a DOM, the parts of an
+     * OpenDocument file are gone through as a stream.
+     */
+    private const OOXML_MAX_CHECKED_BYTES = 16_777_216;
+    private const ODF_MAX_CHECKED_BYTES = 67_108_864;
+
+    /** Attributes of a tag: the richest styles have less than a hundred. */
+    private const ODF_MAX_ATTRIBUTES = 512;
+
+    /** Largest HTML page converted, in bytes and in tags: nothing stops a conversion that takes too long. */
+    private const HTML_MAX_BYTES = 33_554_432;
+    private const HTML_MAX_TAGS = 500_000;
+
+    /** Beginning kept of a style sheet, and of an attribute other than an image. */
+    private const HTML_MAX_STYLE_BYTES = 1_048_576;
+    private const HTML_MAX_ATTRIBUTE_BYTES = 65_536;
+
+    /** Elements of HTML that refer to something, or that LibreOffice reads in its own way. */
+    private const HTML_REMOVED_ELEMENTS = ['applet', 'base', 'frame', 'link', 'meta', 'object'];
+
+    /** Elements of HTML whose content is not part of the text. */
+    private const HTML_HIDDEN_ELEMENTS = ['iframe', 'script', 'style', 'template'];
+
+    /** Attributes of HTML that only say what an element looks like. */
+    private const HTML_KEPT_ATTRIBUTES = [
+        'align', 'alt', 'bgcolor', 'border', 'cellpadding', 'cellspacing', 'checked', 'class', 'clear', 'color',
+        'cols', 'colspan', 'dir', 'face', 'height', 'hspace', 'id', 'lang', 'link', 'noshade', 'nowrap', 'rows',
+        'rowspan', 'rules', 'size', 'span', 'start', 'style', 'text', 'type', 'valign', 'value', 'vlink', 'vspace',
+        'width',
     ];
 
     private const PREVIEW_HEADER_HEIGHT = 24;
@@ -52,18 +145,59 @@ final class ThumbnailGenerator
     private const PREVIEW_MAX_W = 400;
     private const PREVIEW_MAX_H = 500;
 
+    /**
+     * Text looked at for a preview, in bytes: the 31 lines of 61 characters
+     * it has room for, of four bytes at most.
+     */
+    private const PREVIEW_MAX_TEXT_BYTES = 8192;
+
+    /** Paragraphs looked at for a preview: about 25 fill it. */
+    private const PREVIEW_MAX_PARAGRAPHS = 40;
+
+    /** Paragraphs and runs gone through to find them, empty ones included. */
+    private const PREVIEW_MAX_ELEMENTS = 20_000;
+
     private const GRID_CELL_W = 60;
     private const GRID_CELL_H = 18;
     private const GRID_MAX_COLS = 8;
     private const GRID_MAX_ROWS = 20;
     private const GRID_CELL_CHARS = 8;
 
+    /** Bytes looked at for them: some of the characters are not drawn. */
+    private const GRID_CELL_BYTES = 256;
+
+    /** How much of a CSV file is read: far more than the rows of a preview. */
+    private const CSV_SAMPLE_BYTES = 262_144;
+
     private const PDF_MIN_JPEG_SIZE = 1000;
     private const PDF_MIN_PNG_SIZE = 500;
     private const PDF_MAX_TEXT_LENGTH = 2000;
     private const PDF_MIN_IMAGE_AREA = 40000;
     private const PDF_MIN_TEXT_CHARS = 30;
+
+    /** How much of a stream is searched for text; a page is far below. */
+    private const PDF_MAX_STREAM_BYTES = 4_194_304;
+
+    /** How much is decoded and searched in a whole file. */
+    private const PDF_MAX_SEARCHED_BYTES = 134_217_728;
+
+    /** Strings gone through in a whole file, empty ones included. */
+    private const PDF_MAX_TEXT_OPERANDS = 2_000_000;
+
+    /**
+     * Resolutions a page is rendered at: the first one, or the next when
+     * the page is so large that the result could not be decoded.
+     */
+    private const PDF_RESOLUTIONS = [150, 36];
+
+    /** Resolution at which the size of a page is asked beforehand. */
+    private const PDF_PROBE_RESOLUTION = 5;
+
+    /** Longest name an entry of a ZIP archive can have. */
+    private const ZIP_MAX_NAME_BYTES = 65_535;
+
     private const OOXML_THUMB_MIN_BRIGHTNESS = 10;
+    private const OOXML_THUMB_SAMPLES_PER_SIDE = 50;
 
     private const OOXML_THUMBNAIL_PATHS = [
         'docProps/thumbnail.jpeg',
@@ -71,9 +205,33 @@ final class ThumbnailGenerator
         'docProps/thumbnail.png',
     ];
 
+    /**
+     * What to draw instead of the characters the fonts of GD (ISO-8859-2)
+     * do not have: the letters of Western European languages and the usual
+     * typographic marks.
+     */
+    private const GD_SUBSTITUTES = [
+        'À' => 'A', 'Ã' => 'A', 'Å' => 'A', 'Æ' => 'AE', 'È' => 'E', 'Ê' => 'E', 'Ì' => 'I', 'Ï' => 'I',
+        'Ð' => 'D', 'Ñ' => 'N', 'Ò' => 'O', 'Õ' => 'O', 'Ø' => 'O', 'Œ' => 'OE', 'Ù' => 'U', 'Û' => 'U',
+        'Ÿ' => 'Y', 'Þ' => 'Th', 'Ğ' => 'G', 'İ' => 'I',
+        'à' => 'a', 'ã' => 'a', 'å' => 'a', 'æ' => 'ae', 'è' => 'e', 'ê' => 'e', 'ì' => 'i', 'ï' => 'i',
+        'ð' => 'd', 'ñ' => 'n', 'ò' => 'o', 'õ' => 'o', 'ø' => 'o', 'œ' => 'oe', 'ù' => 'u', 'û' => 'u',
+        'ÿ' => 'y', 'þ' => 'th', 'ğ' => 'g', 'ı' => 'i',
+        '‘' => "'", '’' => "'", '‚' => ',', '“' => '"', '”' => '"', '„' => '"', '«' => '"', '»' => '"',
+        '‹' => "'", '›' => "'", '‐' => '-', '‑' => '-', '–' => '-', '—' => '-', '−' => '-', '…' => '...',
+        '•' => '*', '·' => '.', '€' => 'EUR', '©' => '(c)', '®' => '(r)', '™' => '(tm)',
+        "\u{2009}" => ' ', "\u{202F}" => ' ',
+    ];
+
+    /** Where a shell looks for a program when it is given no PATH. */
+    private const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
     private const OOXML_NS_WP = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     private const OOXML_NS_SS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
     private const OOXML_NS_DML = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+    private const OOXML_NS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+    private static int $timeout = self::DEFAULT_TIMEOUT;
 
     /* =============================================================
      | Public API — from Image element
@@ -126,6 +284,10 @@ final class ThumbnailGenerator
     /**
      * Generate a thumbnail from any supported file.
      *
+     * @param  int  $page  page of the document or frame of the TIFF, from 0;
+     *                     ignored for the formats that have a single one
+     * @param  Format|string|null  $format  format of the file, by its usual extension, when its name
+     *                                      does not tell (an upload); by default the extension it has
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
     public static function fromFile(
@@ -134,15 +296,17 @@ final class ThumbnailGenerator
         int $maxHeight = self::DEFAULT_HEIGHT,
         int $quality = self::DEFAULT_QUALITY,
         int $page = 0,
+        Format|string|null $format = null,
     ): ?array {
-        if (! file_exists($filePath) || ! is_file($filePath)) {
-            return null;
-        }
-
-        $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+        $format = $format instanceof Format ? $format->extension() : $format;
+        $ext = strtolower(ltrim($format ?? pathinfo($filePath, PATHINFO_EXTENSION), '.'));
 
         if (in_array($ext, self::IMAGE_EXTENSIONS, true)) {
-            return self::thumbnailFromImage($filePath, $maxWidth, $maxHeight, $quality);
+            return self::thumbnailFromImage($filePath, $page, $maxWidth, $maxHeight, $quality);
+        }
+
+        if (! file_exists($filePath) || ! is_file($filePath)) {
+            return null;
         }
 
         if ($ext === 'pdf') {
@@ -150,17 +314,17 @@ final class ThumbnailGenerator
         }
 
         if (in_array($ext, self::OOXML_EXTENSIONS, true)) {
-            return self::thumbnailViaLibreOffice($filePath, $page, $maxWidth, $maxHeight, $quality)
+            return self::thumbnailViaLibreOffice($filePath, $ext, $page, $maxWidth, $maxHeight, $quality)
                 ?? self::thumbnailFromOoxml($filePath, $ext, $maxWidth, $maxHeight, $quality);
         }
 
         if (in_array($ext, ['csv', 'tsv'], true)) {
-            return self::thumbnailViaLibreOffice($filePath, $page, $maxWidth, $maxHeight, $quality)
-                ?? self::renderCsvPreview($filePath, $maxWidth, $maxHeight, $quality);
+            return self::thumbnailViaLibreOffice($filePath, $ext, $page, $maxWidth, $maxHeight, $quality)
+                ?? self::renderCsvPreview($filePath, $ext, $maxWidth, $maxHeight, $quality);
         }
 
-        if (in_array($ext, self::OFFICE_EXTENSIONS, true)) {
-            return self::thumbnailViaLibreOffice($filePath, $page, $maxWidth, $maxHeight, $quality);
+        if (isset(self::LIBREOFFICE_FILTERS[$ext])) {
+            return self::thumbnailViaLibreOffice($filePath, $ext, $page, $maxWidth, $maxHeight, $quality);
         }
 
         return null;
@@ -175,8 +339,9 @@ final class ThumbnailGenerator
         int $maxHeight = self::DEFAULT_HEIGHT,
         int $quality = self::DEFAULT_QUALITY,
         int $page = 0,
+        Format|string|null $format = null,
     ): ?string {
-        return self::toDataUri(self::fromFile($filePath, $maxWidth, $maxHeight, $quality, $page));
+        return self::toDataUri(self::fromFile($filePath, $maxWidth, $maxHeight, $quality, $page, $format));
     }
 
     /**
@@ -190,8 +355,26 @@ final class ThumbnailGenerator
         int $maxHeight = self::DEFAULT_HEIGHT,
         int $quality = self::DEFAULT_QUALITY,
         int $page = 0,
+        Format|string|null $format = null,
     ): ?string {
-        return self::toBase64(self::fromFile($filePath, $maxWidth, $maxHeight, $quality, $page));
+        return self::toBase64(self::fromFile($filePath, $maxWidth, $maxHeight, $quality, $page, $format));
+    }
+
+    /**
+     * Sets how long LibreOffice and Ghostscript may each work on a file, in
+     * seconds; 0 for no limit. One that takes longer is stopped, and the
+     * thumbnail made without it when that is possible.
+     *
+     * Not followed by ImageMagick, which runs Ghostscript on its own, nor on
+     * a host where PHP cannot supervise a process (proc_open() disabled).
+     */
+    public static function setTimeout(int $seconds): void
+    {
+        if ($seconds < 0) {
+            throw new \InvalidArgumentException('The timeout of the converters cannot be negative.');
+        }
+
+        self::$timeout = $seconds;
     }
 
     /**
@@ -217,6 +400,9 @@ final class ThumbnailGenerator
     /**
      * Resize raw image data while preserving aspect ratio.
      *
+     * Null when the data is not an image that can be decoded, or when its
+     * canvas does not fit in the memory left ({@see ImageSource::canDecode()}).
+     *
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
     public static function resize(
@@ -225,9 +411,14 @@ final class ThumbnailGenerator
         int $maxHeight = self::DEFAULT_HEIGHT,
         int $quality = self::DEFAULT_QUALITY,
     ): ?array {
-        $source = @imagecreatefromstring($imageData);
+        // GD does not read TIFF, the usual container of scans.
+        if (ImageSource::mimeType($imageData) === 'image/tiff') {
+            return self::resizeTiff($imageData, 0, $maxWidth, $maxHeight, $quality);
+        }
 
-        if ($source === false) {
+        $source = self::decodeImage($imageData);
+
+        if ($source === null) {
             return null;
         }
 
@@ -266,11 +457,47 @@ final class ThumbnailGenerator
     /**
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
-    private static function thumbnailFromImage(string $path, int $maxW, int $maxH, int $quality): ?array
+    private static function thumbnailFromImage(string $path, int $page, int $maxW, int $maxH, int $quality): ?array
     {
-        $data = file_get_contents($path);
+        $data = ImageSource::read($path);
 
-        return $data !== false ? self::resize($data, $maxW, $maxH, $quality) : null;
+        if ($data === null) {
+            return null;
+        }
+
+        // The only image format whose frames are the pages of a document.
+        return ImageSource::mimeType($data) === 'image/tiff'
+            ? self::resizeTiff($data, $page, $maxW, $maxH, $quality)
+            : self::resize($data, $maxW, $maxH, $quality);
+    }
+
+    /**
+     * One frame of a TIFF, always converted to PNG: browsers do not display
+     * TIFF, whatever its size.
+     *
+     * @return array{data: string, mimeType: string, width: int, height: int}|null
+     */
+    private static function resizeTiff(string $data, int $page, int $maxW, int $maxH, int $quality): ?array
+    {
+        if (! extension_loaded('imagick')) {
+            return null;
+        }
+
+        // Imagick can be told which decoder and which frame to use for a
+        // file, not for a string.
+        $tmpFile = @tempnam(sys_get_temp_dir(), 'paperdoc_thumb_');
+
+        if ($tmpFile === false) {
+            return null;
+        }
+
+        try {
+            return @file_put_contents($tmpFile, $data) === strlen($data)
+                ? self::renderWithImagick('tiff', $tmpFile, $page, $maxW, $maxH, $quality)
+                : null;
+        } finally {
+            @unlink($tmpFile);
+        }
     }
 
     /* =============================================================
@@ -283,18 +510,15 @@ final class ThumbnailGenerator
      */
     private static function thumbnailFromPdf(string $path, int $page, int $maxW, int $maxH, int $quality): ?array
     {
-        if (extension_loaded('imagick')) {
-            $result = self::renderWithImagick($path, $page, $maxW, $maxH, $quality);
+        $realPath = self::isPdf($path) ? realpath($path) : false;
+
+        if ($realPath !== false) {
+            $result = self::renderWithImagick('pdf', $realPath, $page, $maxW, $maxH, $quality)
+                ?? self::renderWithGhostscript($realPath, $page, $maxW, $maxH, $quality);
 
             if ($result !== null) {
                 return $result;
             }
-        }
-
-        $result = self::renderWithGhostscript($path, $page, $maxW, $maxH, $quality);
-
-        if ($result !== null) {
-            return $result;
         }
 
         if (extension_loaded('gd')) {
@@ -305,15 +529,31 @@ final class ThumbnailGenerator
     }
 
     /**
+     * Whether the file is what its extension says.
+     *
+     * Checked before an external program opens it, because both look at the
+     * content and not at the name: ImageMagick would decode an SVG, which
+     * can include any file of the server, and Ghostscript would run a
+     * PostScript program. The header has to come first (the PDF parser asks
+     * for the same): "%PDF-" is also a comment of PostScript, and fits in
+     * one of SVG.
+     */
+    private static function isPdf(string $path): bool
+    {
+        return @file_get_contents($path, false, null, 0, 5) === '%PDF-';
+    }
+
+    /**
      * Pure-PHP PDF thumbnail: parse text first, fall back to large embedded images.
      *
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
     private static function renderPdfNative(string $path, int $page, int $maxW, int $maxH, int $quality): ?array
     {
-        $content = file_get_contents($path);
+        // The file is held in memory together with a copy of one of its streams.
+        $content = self::readWithin($path, 3);
 
-        if ($content === false || ! str_starts_with($content, '%PDF')) {
+        if ($content === null || ! str_starts_with($content, '%PDF')) {
             return null;
         }
 
@@ -359,7 +599,7 @@ final class ThumbnailGenerator
                 }
 
                 $imgData = substr($content, $pos, $end - $pos + strlen($footer) + $footerExtra);
-                $offset = $end + strlen($footer) + $footerExtra;
+                $offset = min(strlen($content), $end + strlen($footer) + $footerExtra);
 
                 if (strlen($imgData) < $minSize) {
                     continue;
@@ -373,7 +613,7 @@ final class ThumbnailGenerator
 
                 $area = $size[0] * $size[1];
 
-                if ($area < self::PDF_MIN_IMAGE_AREA) {
+                if ($area < self::PDF_MIN_IMAGE_AREA || ! ImageSource::canDecode($size[0], $size[1])) {
                     continue;
                 }
 
@@ -412,35 +652,36 @@ final class ThumbnailGenerator
     private static function extractPdfText(string $content, int $page): ?string
     {
         $text = '';
+        $textStreamIndex = 0;
+        $budget = self::PDF_MAX_TEXT_OPERANDS;
 
-        if (preg_match_all('/stream\r?\n(.+?)\r?\nendstream/s', $content, $matches)) {
-            $textStreamIndex = 0;
+        foreach (self::pdfStreams($content) as $stream) {
+            $extracted = self::extractTextOperators($stream, $budget);
 
-            foreach ($matches[1] as $streamData) {
-                $decoded = self::decompressStream($streamData);
-                $extracted = self::extractTextOperators($decoded);
+            if ($budget <= 0) {
+                break;
+            }
 
-                if ($extracted === '') {
-                    continue;
-                }
+            if ($extracted === '') {
+                continue;
+            }
 
-                if ($textStreamIndex >= $page && $textStreamIndex < $page + 5) {
-                    $text .= $extracted . "\n\n";
-                }
+            if ($textStreamIndex >= $page && $textStreamIndex < $page + 5) {
+                $text .= $extracted . "\n\n";
+            }
 
-                $textStreamIndex++;
+            $textStreamIndex++;
 
-                if ($textStreamIndex > $page && strlen($text) > self::PDF_MAX_TEXT_LENGTH) {
-                    break;
-                }
+            if ($textStreamIndex > $page && strlen($text) > self::PDF_MAX_TEXT_LENGTH) {
+                break;
             }
         }
 
-        if (trim($text) === '' && preg_match_all('/\bBT\b(.+?)\bET\b/s', $content, $btMatches)) {
-            foreach ($btMatches[1] as $btBlock) {
-                $text .= self::extractTextOperators($btBlock) . "\n";
+        if (trim($text) === '') {
+            foreach (self::pdfTextBlocks($content) as $btBlock) {
+                $text .= self::extractTextOperators($btBlock, $budget) . "\n";
 
-                if (strlen($text) > self::PDF_MAX_TEXT_LENGTH) {
+                if ($budget <= 0 || strlen($text) > self::PDF_MAX_TEXT_LENGTH) {
                     break;
                 }
             }
@@ -452,33 +693,121 @@ final class ThumbnailGenerator
     }
 
     /**
-     * Parse PDF text operators (Tj, TJ, ') from a content stream.
+     * The beginning of each stream of a PDF, decoded, one at a time.
+     *
+     * @return \Generator<int, string>
      */
-    private static function extractTextOperators(string $stream): string
+    private static function pdfStreams(string $content): \Generator
     {
-        $parts = [];
+        $offset = 0;
+        $limit = self::pdfStreamLimit();
+        $budget = self::PDF_MAX_SEARCHED_BYTES;
 
-        if (preg_match_all('/\(([^)]*)\)\s*Tj/s', $stream, $m)) {
-            foreach ($m[1] as $str) {
-                $parts[] = self::decodePdfString($str);
+        while ($budget > 0 && preg_match('/stream\r?\n/', $content, $m, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $m[0][1] + strlen($m[0][0]);
+            $end = strpos($content, 'endstream', $start);
+
+            if ($end === false) {
+                return;
             }
-        }
 
-        if (preg_match_all('/\[([^\]]*)\]\s*TJ/s', $stream, $m)) {
-            foreach ($m[1] as $array) {
-                if (preg_match_all('/\(([^)]*)\)/', $array, $sub)) {
-                    $parts[] = implode('', array_map(self::decodePdfString(...), $sub[1]));
+            yield self::decompressStream(substr($content, $start, min($end - $start, $limit)), $limit, $budget);
+
+            $offset = $end + strlen('endstream');
+        }
+    }
+
+    /**
+     * What stands between BT and ET anywhere in a PDF, one block at a time:
+     * a file whose streams are not delimited as they should be.
+     *
+     * @return \Generator<int, string>
+     */
+    private static function pdfTextBlocks(string $content): \Generator
+    {
+        $offset = 0;
+        $limit = self::pdfStreamLimit();
+
+        // Two searches: a single pattern goes through the rest of the file
+        // again for each BT when there is no ET.
+        while (preg_match('/\bBT\b/', $content, $m, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $m[0][1] + strlen('BT');
+
+            if (preg_match('/\bET\b/', $content, $m, PREG_OFFSET_CAPTURE, $start) !== 1) {
+                return;
+            }
+
+            yield substr($content, $start, min($m[0][1] - $start, $limit));
+
+            $offset = $m[0][1] + strlen('ET');
+        }
+    }
+
+    /**
+     * How much of a stream is held in memory: it is there several times,
+     * stored, decoded and in pieces.
+     */
+    private static function pdfStreamLimit(): int
+    {
+        $available = Memory::available();
+
+        return $available === null ? self::PDF_MAX_STREAM_BYTES : min(self::PDF_MAX_STREAM_BYTES, intdiv($available, 8));
+    }
+
+    /**
+     * Parse PDF text operators (Tj, TJ, ') from a content stream, until
+     * there is more text than a preview shows.
+     *
+     * @param  int  $budget  strings that may still be gone through
+     */
+    private static function extractTextOperators(string $stream, int &$budget): string
+    {
+        $text = '';
+        $operators = [['Tj', '(', ')', ' '], ['TJ', '[', ']', ' '], ["'", '(', ')', "\n "]];
+
+        foreach ($operators as [$operator, $open, $close, $separator]) {
+            foreach (self::pdfOperands($stream, $open, $close, $operator, $budget) as $operand) {
+                $strings = $open === '[' ? self::pdfOperands($operand, '(', ')', '', $budget) : [$operand];
+                $hasString = false;
+
+                foreach ($strings as $string) {
+                    $hasString = true;
+                    $text .= self::decodePdfString(substr($string, 0, self::PREVIEW_MAX_TEXT_BYTES));
+
+                    if (strlen($text) >= self::PREVIEW_MAX_TEXT_BYTES) {
+                        return trim($text);
+                    }
                 }
+
+                $text .= $hasString ? $separator : '';
             }
         }
 
-        if (preg_match_all("/\(([^)]*)\)\s*'/s", $stream, $m)) {
-            foreach ($m[1] as $str) {
-                $parts[] = self::decodePdfString($str) . "\n";
+        return trim($text);
+    }
+
+    /**
+     * What stands between two delimiters in front of an operator. The next
+     * delimiters are looked for after the ones that were found, never in
+     * between: the time taken does not depend on what the stream is made of.
+     *
+     * @param  int  $budget  operands that may still be gone through, whatever follows them
+     * @return \Generator<int, string>
+     */
+    private static function pdfOperands(string $stream, string $open, string $close, string $operator, int &$budget): \Generator
+    {
+        $offset = 0;
+
+        while ($budget > 0
+            && ($start = strpos($stream, $open, $offset)) !== false
+            && ($end = strpos($stream, $close, $start)) !== false) {
+            $budget--;
+            $offset = $end + 1;
+
+            if (preg_match("/\\G\s*{$operator}/", $stream, $m, 0, $offset) === 1) {
+                yield substr($stream, $start + 1, $end - $start - 1);
             }
         }
-
-        return trim(implode(' ', $parts));
     }
 
     private static function decodePdfString(string $str): string
@@ -490,28 +819,78 @@ final class ThumbnailGenerator
         );
     }
 
-    private static function decompressStream(string $data): string
+    /**
+     * The beginning of the decoded stream, or of the stream itself when it
+     * is not compressed.
+     *
+     * Decoded piece by piece: gzuncompress() gives nothing of a stream that
+     * is larger than the size it is allowed.
+     *
+     * @param  int  $budget  bytes that may still be decoded and searched
+     */
+    private static function decompressStream(string $data, int $limit, int &$budget): string
     {
-        $decoded = @gzuncompress($data);
+        foreach ([ZLIB_ENCODING_DEFLATE, ZLIB_ENCODING_RAW] as $encoding) {
+            $context = inflate_init($encoding);
+            $decoded = '';
 
-        if ($decoded !== false) {
-            return $decoded;
+            for ($offset = 0; $context !== false && $offset < strlen($data); $offset += 1024) {
+                $piece = @inflate_add($context, substr($data, $offset, 1024));
+
+                if ($piece === false) {
+                    break;
+                }
+
+                $decoded .= $piece;
+                $budget -= strlen($piece);
+
+                if (strlen($decoded) >= $limit || inflate_get_status($context) === ZLIB_STREAM_END) {
+                    return $decoded;
+                }
+            }
         }
 
-        $decoded = @gzinflate($data);
+        $budget -= strlen($data);
 
-        return $decoded !== false ? $decoded : $data;
+        return $data;
     }
 
     /**
+     * Render one page of a PDF, or one frame of a TIFF.
+     *
+     * @param  'pdf'|'tiff'  $format  the only decoder ImageMagick may use: it would
+     *                                otherwise choose one from the content
+     * @param  string  $path  absolute path
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
-    private static function renderWithImagick(string $path, int $page, int $maxW, int $maxH, int $quality): ?array
+    private static function renderWithImagick(string $format, string $path, int $page, int $maxW, int $maxH, int $quality): ?array
     {
+        if (! extension_loaded('imagick')) {
+            return null;
+        }
+
+        $source = "{$format}:{$path}[{$page}]";
+
         try {
+            // Asked to the decoder itself: PHP and libtiff do not read the
+            // same size when a file declares two, and a few hundred bytes of
+            // PDF can declare a page of any size.
+            $header = new \Imagick();
+            $header->setResolution(self::PDF_PROBE_RESOLUTION, self::PDF_PROBE_RESOLUTION);
+            $header->pingImage($source);
+            [$width, $height] = [$header->getImageWidth(), $header->getImageHeight()];
+
+            $resolution = $format === 'pdf'
+                ? self::pdfResolution($width, $height)
+                : (ImageSource::canDecode($width, $height) ? self::PDF_RESOLUTIONS[0] : null);
+
+            if ($resolution === null) {
+                return null;
+            }
+
             $im = new \Imagick();
-            $im->setResolution(150, 150);
-            $im->readImage($path . "[{$page}]");
+            $im->setResolution($resolution, $resolution);
+            $im->readImage($source);
             $im->setImageFormat('png');
             $im->setImageBackgroundColor('white');
             $im->setImageAlphaChannel(\Imagick::ALPHACHANNEL_REMOVE);
@@ -539,6 +918,7 @@ final class ThumbnailGenerator
     }
 
     /**
+     * @param  string  $path  absolute path: a relative one could start with "-" and be read as an option
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
     private static function renderWithGhostscript(string $path, int $page, int $maxW, int $maxH, int $quality): ?array
@@ -550,20 +930,47 @@ final class ThumbnailGenerator
         }
 
         $tmpFile = self::tempPath('png');
-        $firstPage = $page + 1;
+        $probe = self::runGhostscript($gs, $path, $page, self::PDF_PROBE_RESOLUTION, $tmpFile) ? @getimagesize($tmpFile) : false;
+        $resolution = $probe !== false ? self::pdfResolution($probe[0], $probe[1]) : null;
+        $rendered = $resolution !== null && self::runGhostscript($gs, $path, $page, $resolution, $tmpFile);
 
-        $cmd = sprintf(
-            '%s -dBATCH -dNOPAUSE -dQUIET -sDEVICE=png16m -r150 -dFirstPage=%d -dLastPage=%d -sOutputFile=%s %s 2>/dev/null',
+        return self::readTempAndResize($tmpFile, $rendered, $maxW, $maxH, $quality);
+    }
+
+    private static function runGhostscript(string $gs, string $path, int $page, int $resolution, string $output): bool
+    {
+        // -dSAFER is the default only since Ghostscript 9.50. Its messages go
+        // to stderr as well: 3 KB of PDF can have it print 30 MB on stdout,
+        // which is kept in memory.
+        return self::run(sprintf(
+            '%s -dSAFER -dBATCH -dNOPAUSE -dQUIET -sstdout=%%stderr -sDEVICE=png16m -r%d -dFirstPage=%d -dLastPage=%d -sOutputFile=%s %s 2>/dev/null',
             escapeshellarg($gs),
-            $firstPage,
-            $firstPage,
-            escapeshellarg($tmpFile),
+            $resolution,
+            $page + 1,
+            $page + 1,
+            escapeshellarg($output),
             escapeshellarg($path),
-        );
+        ));
+    }
 
-        exec($cmd, $output, $exitCode);
+    /**
+     * Resolution to render a page at, null when the result could not be
+     * decoded at any.
+     *
+     * @param  int  $width  pixels at PDF_PROBE_RESOLUTION
+     * @param  int  $height  pixels at PDF_PROBE_RESOLUTION
+     */
+    private static function pdfResolution(int $width, int $height): ?int
+    {
+        foreach (self::PDF_RESOLUTIONS as $resolution) {
+            $scale = $resolution / self::PDF_PROBE_RESOLUTION;
 
-        return self::readTempAndResize($tmpFile, $exitCode === 0, $maxW, $maxH, $quality);
+            if (ImageSource::canDecode((int) ceil($width * $scale), (int) ceil($height * $scale))) {
+                return $resolution;
+            }
+        }
+
+        return null;
     }
 
     /* =============================================================
@@ -610,20 +1017,18 @@ final class ThumbnailGenerator
         $data = null;
 
         foreach (self::OOXML_THUMBNAIL_PATHS as $entry) {
-            $data = $zip->getFromName($entry);
+            $data = self::readEntry($zip, $entry);
 
-            if ($data !== false && $data !== '') {
+            if ($data !== null) {
                 break;
             }
-
-            $data = null;
         }
 
         $data ??= self::resolveRelsThumbnail($zip);
 
         $zip->close();
 
-        if ($data === null || $data === '') {
+        if ($data === null) {
             return null;
         }
 
@@ -643,9 +1048,9 @@ final class ThumbnailGenerator
             return true;
         }
 
-        $img = @imagecreatefromstring($imageData);
+        $img = self::decodeImage($imageData);
 
-        if ($img === false) {
+        if ($img === null) {
             return false;
         }
 
@@ -656,26 +1061,30 @@ final class ThumbnailGenerator
             return false;
         }
 
-        $sampleSize = min(200, $w * $h);
-        $totalR = 0;
-        $totalG = 0;
-        $totalB = 0;
+        // Over the whole image: the first rows of a page are its blank margin.
+        $stepX = max(1, intdiv($w, self::OOXML_THUMB_SAMPLES_PER_SIDE));
+        $stepY = max(1, intdiv($h, self::OOXML_THUMB_SAMPLES_PER_SIDE));
+        $samples = 0;
+        $total = 0;
         $distinctColors = [];
 
-        for ($i = 0; $i < $sampleSize; $i++) {
-            $sx = ($i * 7) % $w;
-            $sy = (int) (($i * 13) / $w) % $h;
-            $rgb = imagecolorat($img, $sx, $sy);
-            $r = ($rgb >> 16) & 0xFF;
-            $g = ($rgb >> 8) & 0xFF;
-            $b = $rgb & 0xFF;
-            $totalR += $r;
-            $totalG += $g;
-            $totalB += $b;
-            $distinctColors[($r >> 4) . '-' . ($g >> 4) . '-' . ($b >> 4)] = true;
+        for ($sy = 0; $sy < $h; $sy += $stepY) {
+            for ($sx = 0; $sx < $w; $sx += $stepX) {
+                $color = imagecolorat($img, $sx, $sy);
+
+                if ($color === false) {
+                    continue;
+                }
+
+                // The value of a pixel is an index when the image has a palette.
+                ['red' => $r, 'green' => $g, 'blue' => $b] = imagecolorsforindex($img, $color);
+                $samples++;
+                $total += $r + $g + $b;
+                $distinctColors[($r >> 4) . '-' . ($g >> 4) . '-' . ($b >> 4)] = true;
+            }
         }
 
-        $avgBrightness = ($totalR + $totalG + $totalB) / ($sampleSize * 3);
+        $avgBrightness = $total / (max(1, $samples) * 3);
 
         if ($avgBrightness < self::OOXML_THUMB_MIN_BRIGHTNESS) {
             return false;
@@ -693,32 +1102,26 @@ final class ThumbnailGenerator
      */
     private static function resolveRelsThumbnail(\ZipArchive $zip): ?string
     {
-        $rels = $zip->getFromName('_rels/.rels');
+        $rels = self::readXmlEntry($zip, '_rels/.rels');
 
-        if ($rels === false) {
+        if ($rels === null) {
             return null;
         }
 
-        $xml = @simplexml_load_string($rels);
-
-        if ($xml === false) {
-            return null;
-        }
-
-        foreach ($xml->Relationship as $rel) {
-            if (! str_contains((string) ($rel['Type'] ?? ''), '/thumbnail')) {
+        foreach (Xml::elements($rels, 'Relationship') as $rel) {
+            if (! str_contains($rel->getAttribute('Type'), '/thumbnail')) {
                 continue;
             }
 
-            $target = (string) ($rel['Target'] ?? '');
+            $target = $rel->getAttribute('Target');
 
             if ($target === '') {
                 continue;
             }
 
-            $data = $zip->getFromName(ltrim($target, '/'));
+            $data = self::readEntry($zip, ltrim($target, '/'));
 
-            if ($data !== false && $data !== '') {
+            if ($data !== null) {
                 return $data;
             }
         }
@@ -731,13 +1134,13 @@ final class ThumbnailGenerator
      */
     private static function renderDocxPreview(string $path, int $maxW, int $maxH, int $quality): ?array
     {
-        $xml = self::readFromZip($path, 'word/document.xml');
+        $dom = self::readXmlFromZip($path, 'word/document.xml');
 
-        if ($xml === null) {
+        if ($dom === null) {
             return null;
         }
 
-        $styledParagraphs = self::parseDocxStyledParagraphs($xml);
+        $styledParagraphs = self::parseDocxStyledParagraphs($dom);
 
         return $styledParagraphs !== []
             ? self::renderStyledPreview($styledParagraphs, $maxW, $maxH, $quality, 'DOCX')
@@ -745,19 +1148,21 @@ final class ThumbnailGenerator
     }
 
     /**
-     * Parse DOCX XML into styled paragraph descriptors.
+     * Parse the main part of a DOCX into styled paragraph descriptors.
      *
      * @return array<int, array{text: string, style: string, bold: bool, italic: bool}>
      */
-    private static function parseDocxStyledParagraphs(string $xml): array
+    private static function parseDocxStyledParagraphs(\DOMDocument $dom): array
     {
-        $dom = new \DOMDocument();
-        @$dom->loadXML($xml);
-
         $ns = self::OOXML_NS_WP;
         $paragraphs = [];
+        $elements = 0;
 
-        foreach ($dom->getElementsByTagNameNS($ns, 'p') as $pNode) {
+        foreach (Xml::elements($dom, 'p', $ns) as $pNode) {
+            if (++$elements > self::PREVIEW_MAX_ELEMENTS || count($paragraphs) >= self::PREVIEW_MAX_PARAGRAPHS) {
+                break;
+            }
+
             $style = 'body';
             $pBold = false;
             $pItalic = false;
@@ -803,6 +1208,10 @@ final class ThumbnailGenerator
             $inFieldCode = false;
 
             foreach ($pNode->childNodes as $child) {
+                if (++$elements > self::PREVIEW_MAX_ELEMENTS || strlen($text) >= self::PREVIEW_MAX_TEXT_BYTES) {
+                    break;
+                }
+
                 if ($child->nodeType !== XML_ELEMENT_NODE) {
                     continue;
                 }
@@ -860,7 +1269,7 @@ final class ThumbnailGenerator
                     }
                 }
 
-                foreach ($run->getElementsByTagNameNS($ns, 't') as $t) {
+                foreach (Xml::elements($run, 't', $ns) as $t) {
                     $text .= $t->textContent;
                 }
             }
@@ -897,64 +1306,154 @@ final class ThumbnailGenerator
             return null;
         }
 
-        $sharedStrings = self::parseXlsxSharedStrings($zip);
-        $sheetXml = $zip->getFromName('xl/worksheets/sheet1.xml');
+        [$sheetPart, $stringsPart] = self::xlsxParts($zip);
+        $sheet = self::readXmlEntry($zip, $sheetPart);
+        [$rows, $maxCols] = $sheet !== null ? self::parseXlsxSheet($sheet) : [[], 0];
+        $rows = self::resolveSharedStrings($zip, $stringsPart, $rows);
         $zip->close();
 
-        if ($sheetXml === false) {
-            return null;
-        }
-
-        [$rows, $maxCols] = self::parseXlsxSheet($sheetXml, $sharedStrings);
-
-        return $rows !== [] ? self::renderGridPreview($rows, $maxCols, $maxW, $maxH, $quality) : null;
+        return $rows !== null && $rows !== [] ? self::renderGridPreview($rows, $maxCols, $maxW, $maxH, $quality) : null;
     }
 
     /**
-     * @return string[]
+     * Names of the parts that hold the first worksheet and the shared
+     * strings. The usual ones are a habit: only the relationships of the
+     * workbook tell, and the number in the name of a sheet does not follow
+     * the order of the tabs.
+     *
+     * @return array{string, string}
      */
-    private static function parseXlsxSharedStrings(\ZipArchive $zip): array
+    private static function xlsxParts(\ZipArchive $zip): array
     {
-        $ssXml = $zip->getFromName('xl/sharedStrings.xml');
+        $sheet = '/xl/worksheets/sheet1.xml';
+        $strings = '/xl/sharedStrings.xml';
+        $worksheets = [];
+        $elements = 0;
 
-        if ($ssXml === false) {
-            return [];
+        $rels = self::readXmlEntry($zip, 'xl/_rels/workbook.xml.rels');
+
+        foreach ($rels === null ? [] : Xml::elements($rels, 'Relationship') as $rel) {
+            if (++$elements > self::PREVIEW_MAX_ELEMENTS) {
+                break;
+            }
+
+            $type = $rel->getAttribute('Type');
+
+            if (str_ends_with($type, '/sharedStrings')) {
+                $strings = $rel->getAttribute('Target');
+            } elseif (str_ends_with($type, '/worksheet')) {
+                $worksheets[$rel->getAttribute('Id')] = $rel->getAttribute('Target');
+            }
         }
 
-        $dom = new \DOMDocument();
-        @$dom->loadXML($ssXml);
+        // A tab can also be a chart, which has no cells to show.
+        $workbook = self::readXmlEntry($zip, 'xl/workbook.xml');
+
+        foreach ($workbook === null ? [] : Xml::elements($workbook, 'sheet', self::OOXML_NS_SS) as $tab) {
+            $target = $worksheets[$tab->getAttributeNS(self::OOXML_NS_REL, 'id')] ?? null;
+
+            if ($target !== null) {
+                $sheet = $target;
+
+                break;
+            }
+        }
+
+        return [self::workbookTarget($sheet), self::workbookTarget($strings)];
+    }
+
+    /**
+     * Name of the part a relationship of the workbook points to: counted
+     * from the root of the package when it starts with "/", else from xl/.
+     */
+    private static function workbookTarget(string $target): string
+    {
+        $segments = [];
+        $target = substr($target, 0, self::ZIP_MAX_NAME_BYTES);
+
+        foreach (explode('/', str_starts_with($target, '/') ? $target : 'xl/' . $target) as $segment) {
+            if ($segment === '..') {
+                array_pop($segments);
+            } elseif ($segment !== '' && $segment !== '.') {
+                $segments[] = $segment;
+            }
+        }
+
+        return implode('/', $segments);
+    }
+
+    /**
+     * Replaces the index of a shared string by its text. Only the strings
+     * of these rows are kept: the table has those of the whole workbook.
+     *
+     * @param  array<int, array<int, string|int>>  $rows  an integer is an index
+     * @return array<int, array<int, string>>|null null when the workbook has a table
+     *                                             that cannot be read: its cells
+     *                                             would show their index in it
+     */
+    private static function resolveSharedStrings(\ZipArchive $zip, string $part, array $rows): ?array
+    {
+        $indexes = [];
+
+        foreach ($rows as $row) {
+            foreach (array_filter($row, is_int(...)) as $index) {
+                $indexes[$index] = true;
+            }
+        }
 
         $strings = [];
 
-        foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_SS, 'si') as $si) {
-            $text = '';
+        if ($indexes !== [] && Archive::has($zip, $part)) {
+            $dom = self::readXmlEntry($zip, $part);
 
-            foreach ($si->getElementsByTagNameNS(self::OOXML_NS_SS, 't') as $t) {
-                $text .= $t->textContent;
+            if ($dom === null) {
+                return null;
             }
 
-            $strings[] = $text;
+            $last = max(array_keys($indexes));
+
+            foreach (Xml::elements($dom, 'si', self::OOXML_NS_SS) as $index => $si) {
+                if ($index > $last) {
+                    break;
+                }
+
+                if (! isset($indexes[$index])) {
+                    continue;
+                }
+
+                $text = '';
+
+                foreach (Xml::elements($si, 't', self::OOXML_NS_SS) as $t) {
+                    $text .= $t->textContent;
+                }
+
+                $strings[$index] = $text;
+            }
         }
 
-        return $strings;
+        return array_map(
+            static fn(array $row): array => array_map(
+                static fn(string|int $cell): string => is_int($cell) ? $strings[$cell] ?? (string) $cell : $cell,
+                $row,
+            ),
+            $rows,
+        );
     }
 
     /**
-     * @param  string[]  $sharedStrings
-     * @return array{0: array<int, array<int, string>>, 1: int}
+     * @return array{0: array<int, array<int, string|int>>, 1: int} rows (the value of a cell,
+     *                                                              or the index of its shared
+     *                                                              string) and columns
      */
-    private static function parseXlsxSheet(string $sheetXml, array $sharedStrings): array
+    private static function parseXlsxSheet(\DOMDocument $dom): array
     {
-        $dom = new \DOMDocument();
-        @$dom->loadXML($sheetXml);
-
         $rows = [];
         $maxCols = 0;
 
-        foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_SS, 'row') as $rowNode) {
+        foreach (Xml::elements($dom, 'row', self::OOXML_NS_SS) as $rowNode) {
             $row = [];
 
-            foreach ($rowNode->getElementsByTagNameNS(self::OOXML_NS_SS, 'c') as $cNode) {
+            foreach (Xml::elements($rowNode, 'c', self::OOXML_NS_SS) as $cNode) {
                 $type = $cNode->getAttribute('t');
                 $vNodes = $cNode->getElementsByTagNameNS(self::OOXML_NS_SS, 'v');
                 $value = '';
@@ -964,12 +1463,11 @@ final class ThumbnailGenerator
                     $value = $vNode->textContent;
                 }
 
-                if ($type === 's' && isset($sharedStrings[(int) $value])) {
-                    $value = $sharedStrings[(int) $value];
-                }
-
                 $colIdx = self::columnIndex($cNode->getAttribute('r'));
-                $row[$colIdx] = $value;
+
+                if ($colIdx !== null) {
+                    $row[$colIdx] = $type === 's' ? (int) $value : $value;
+                }
             }
 
             if ($row !== []) {
@@ -991,22 +1489,28 @@ final class ThumbnailGenerator
      */
     private static function renderPptxPreview(string $path, int $maxW, int $maxH, int $quality): ?array
     {
-        $xml = self::readFromZip($path, 'ppt/slides/slide1.xml');
+        $dom = self::readXmlFromZip($path, 'ppt/slides/slide1.xml');
 
-        if ($xml === null) {
+        if ($dom === null) {
             return null;
         }
 
-        $dom = new \DOMDocument();
-        @$dom->loadXML($xml);
-
         $styled = [];
         $isFirst = true;
+        $elements = 0;
 
-        foreach ($dom->getElementsByTagNameNS(self::OOXML_NS_DML, 'p') as $pNode) {
+        foreach (Xml::elements($dom, 'p', self::OOXML_NS_DML) as $pNode) {
+            if (++$elements > self::PREVIEW_MAX_ELEMENTS || count($styled) >= self::PREVIEW_MAX_PARAGRAPHS) {
+                break;
+            }
+
             $text = '';
 
-            foreach ($pNode->getElementsByTagNameNS(self::OOXML_NS_DML, 't') as $tNode) {
+            foreach (Xml::elements($pNode, 't', self::OOXML_NS_DML) as $tNode) {
+                if (++$elements > self::PREVIEW_MAX_ELEMENTS || strlen($text) >= self::PREVIEW_MAX_TEXT_BYTES) {
+                    break;
+                }
+
                 $text .= $tNode->textContent;
             }
 
@@ -1038,6 +1542,7 @@ final class ThumbnailGenerator
      */
     private static function thumbnailViaLibreOffice(
         string $path,
+        string $ext,
         int $page,
         int $maxW,
         int $maxH,
@@ -1050,54 +1555,519 @@ final class ThumbnailGenerator
         }
 
         $realPath = realpath($path);
+        $filter = self::libreOfficeFilter($path, $ext);
 
-        if ($realPath === false) {
+        if ($realPath === false || $filter === null) {
             return null;
         }
 
-        $uid = md5($realPath . microtime(true) . mt_rand());
+        $uid = bin2hex(random_bytes(16));
         $tmpDir = sys_get_temp_dir() . '/paperdoc_lo_' . $uid;
         $profileDir = sys_get_temp_dir() . '/paperdoc_lo_profile_' . $uid;
-        @mkdir($tmpDir, 0755, true);
-        @mkdir($profileDir, 0755, true);
 
-        $cmd = sprintf(
-            '%s --headless --norestore --nofirststartwizard "-env:UserInstallation=file://%s" --convert-to pdf --outdir %s %s 2>&1',
-            escapeshellarg($lo),
-            $profileDir,
-            escapeshellarg($tmpDir),
-            escapeshellarg($realPath),
+        try {
+            // Without its settings LibreOffice would run with the default ones.
+            if (! @mkdir($tmpDir, 0700)
+                || ! @mkdir($profileDir, 0700)
+                || ! @mkdir($profileDir . '/user', 0700)
+                || @file_put_contents($profileDir . '/user/registrymodifications.xcu', self::LIBREOFFICE_SETTINGS) === false) {
+                return null;
+            }
+
+            $source = self::libreOfficeSource($realPath, $ext, $tmpDir . '/document');
+
+            if ($source === null) {
+                return null;
+            }
+
+            $profileUrl = 'file://' . implode('/', array_map(rawurlencode(...), explode('/', $profileDir)));
+
+            $cmd = sprintf(
+                '%s --headless --norestore --nofirststartwizard %s %s --convert-to pdf --outdir %s %s 2>&1',
+                escapeshellarg($lo),
+                escapeshellarg('-env:UserInstallation=' . $profileUrl),
+                escapeshellarg('--infilter=' . $filter),
+                escapeshellarg($tmpDir),
+                escapeshellarg($source),
+            );
+
+            if (! self::run($cmd)) {
+                return null;
+            }
+
+            $pdfPath = $tmpDir . '/' . pathinfo($source, PATHINFO_FILENAME) . '.pdf';
+
+            // A document the filter does not recognise is reported by the
+            // absence of a file, not by the exit code.
+            if (! file_exists($pdfPath)) {
+                $pdfFiles = glob($tmpDir . '/*.pdf');
+                $pdfPath = $pdfFiles[0] ?? null;
+            }
+
+            if ($pdfPath === null || ! file_exists($pdfPath)) {
+                return null;
+            }
+
+            return self::thumbnailFromPdf($pdfPath, $page, $maxW, $maxH, $quality);
+        } finally {
+            self::cleanupDir($tmpDir);
+            self::cleanupDir($profileDir);
+        }
+    }
+
+    /**
+     * What LibreOffice is given to open: the file, or a copy that refers to
+     * no other file. An image of the server would otherwise be drawn in the
+     * thumbnail of whoever knows, or guesses, where it is.
+     *
+     * @param  string  $copy  where to write a copy, without its extension
+     * @return string|null null when the document cannot be converted safely
+     */
+    private static function libreOfficeSource(string $path, string $ext, string $copy): ?string
+    {
+        $copy .= '.' . $ext;
+
+        if (in_array($ext, [...self::OOXML_EXTENSIONS, 'odt', 'ods', 'odp', 'odg'], true)) {
+            return @copy($path, $copy) && self::closePackage($copy, $ext) ? $copy : null;
+        }
+
+        if (! in_array($ext, ['html', 'htm', 'rtf'], true)) {
+            return $path;
+        }
+
+        // A page is there several times: as it is, in UTF-8, where it may be
+        // three times as long, and what is taken out of it to be written.
+        $content = self::readWithin($path, $ext === 'rtf' ? 4 : 12);
+
+        if ($content === null) {
+            return null;
+        }
+
+        // The instruction of a field may load an image (INCLUDEPICTURE), and
+        // can be spelled in many ways; the control word before it has only
+        // one. Under another name the instruction is ignored and the result
+        // of the field, stored next to it, is shown. Same length: a binary
+        // picture that would contain this word has a declared size.
+        if ($ext === 'rtf') {
+            $content = str_replace('\\fldinst', '\\fldinsx', $content);
+
+            return @file_put_contents($copy, $content) === strlen($content) ? $copy : null;
+        }
+
+        $target = @fopen($copy, 'wb');
+
+        if ($target === false) {
+            return null;
+        }
+
+        $written = self::writeHtmlWithoutReferences($content, $target);
+
+        return fclose($target) && $written ? $copy : null;
+    }
+
+    /**
+     * Removes from the copy of a package what refers to a file outside of
+     * it, or gives up. The archive is written again in any case, for
+     * LibreOffice to read in it the same entries as here.
+     */
+    private static function closePackage(string $path, string $ext): bool
+    {
+        if (! class_exists(\ZipArchive::class)) {
+            return false;
+        }
+
+        $zip = new \ZipArchive();
+
+        if ($zip->open($path) !== true) {
+            return false;
+        }
+
+        $ooxml = in_array($ext, self::OOXML_EXTENSIONS, true);
+        $budget = $ooxml ? self::OOXML_MAX_CHECKED_BYTES : self::ODF_MAX_CHECKED_BYTES;
+        $names = [];
+
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $entry = $zip->statIndex($i);
+            $name = strtolower($entry['name'] ?? '');
+            $checked = preg_match($ooxml ? '~\.rels$~D' : '~(^|/)(content|styles)\.xml$~D', $name) === 1;
+            $budget -= $checked ? $entry['size'] ?? 0 : 0;
+
+            // A name that comes twice may not be read in the same order.
+            $closed = $entry !== false && ! isset($names[$name]) && $budget >= 0 && match (true) {
+                ! $checked => true,
+                $ooxml => self::closeRelationships($zip, $i),
+                default => ! self::refersToFiles($zip, $i, $path . '.xml'),
+            };
+
+            if (! $closed) {
+                $zip->unchangeAll();
+                $zip->close();
+
+                return false;
+            }
+
+            $names[$name] = true;
+        }
+
+        // Any change has the archive written again.
+        return $zip->setArchiveComment('Paperdoc ' . bin2hex(random_bytes(8))) && @$zip->close();
+    }
+
+    /**
+     * OOXML: whatever a part links to outside of the package is a
+     * relationship. Its type does not say how the target is used.
+     */
+    private static function closeRelationships(\ZipArchive $zip, int $index): bool
+    {
+        $name = (string) $zip->getNameIndex($index);
+        $rels = self::readXmlEntry($zip, $name);
+
+        if ($rels === null) {
+            return false;
+        }
+
+        $changed = false;
+
+        foreach (Xml::elements($rels, 'Relationship') as $rel) {
+            if ($rel->getAttribute('TargetMode') === 'External'
+                && preg_match('~^(https?|mailto):~i', $rel->getAttribute('Target')) !== 1) {
+                $rel->setAttribute('Target', 'about:blank');
+                $changed = true;
+            }
+        }
+
+        return ! $changed || $zip->addFromString($name, (string) $rels->saveXML());
+    }
+
+    /**
+     * OpenDocument: whether something other than a hyperlink refers to a
+     * file outside of the package. Read as a stream, because this part
+     * holds the whole document. True when it cannot be told.
+     *
+     * @param  string  $part  where to put the part while it is read
+     */
+    private static function refersToFiles(\ZipArchive $zip, int $index, string $part): bool
+    {
+        $stat = $zip->statIndex($index);
+        $stream = class_exists(\XMLReader::class) ? $zip->getStreamIndex($index) : false;
+
+        if ($stat === false || $stream === false
+            || @file_put_contents($part, $stream) !== $stat['size'] || ! self::isReadInLinearTime($part)) {
+            @unlink($part);
+
+            return true;
+        }
+
+        $previous = libxml_use_internal_errors(true);
+        libxml_clear_errors();
+
+        try {
+            $reader = new \XMLReader();
+
+            if (! $reader->open($part, 'UTF-8', LIBXML_NONET)) {
+                return true;
+            }
+
+            while ($reader->read()) {
+                if ($reader->nodeType === \XMLReader::DOC_TYPE) {
+                    return true;
+                }
+
+                if ($reader->nodeType !== \XMLReader::ELEMENT || in_array($reader->localName, ['a', 'event-listener'], true)) {
+                    continue;
+                }
+
+                while ($reader->moveToNextAttribute()) {
+                    // In the package a path has no scheme and does not go up
+                    // (".." alone is the document a chart belongs to).
+                    if (in_array($reader->localName, ['href', 'image-data'], true)
+                        && preg_match('~^https?:~i', $reader->value) !== 1
+                        && preg_match('~[:\\\\]|^\s*/|\.\./~', $reader->value) === 1) {
+                        return true;
+                    }
+                }
+            }
+
+            return libxml_get_last_error() !== false;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+            @unlink($part);
+        }
+    }
+
+    /**
+     * Whether an XML part is in UTF-8, as all of OpenDocument is, and no
+     * tag has a great many attributes: libxml compares each of them with
+     * all the others, a tag of 1 MB would take a minute.
+     */
+    private static function isReadInLinearTime(string $part): bool
+    {
+        $stream = @fopen($part, 'rb');
+
+        if ($stream === false) {
+            return false;
+        }
+
+        try {
+            $start = (string) fread($stream, 1024);
+
+            if (preg_match('/^(?:\xEF\xBB\xBF)?<\?xml[^>]*\sencoding\s*=\s*["\'](?!utf-8["\'])/i', $start) === 1) {
+                return false;
+            }
+
+            rewind($stream);
+
+            // The value of an attribute cannot contain "<".
+            while (($tag = stream_get_line($stream, 1_048_576, '<')) !== false) {
+                if (strlen($tag) > self::ODF_MAX_ATTRIBUTES && preg_match_all('/=\s*+["\']/', $tag) > self::ODF_MAX_ATTRIBUTES) {
+                    return false;
+                }
+            }
+
+            return true;
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /**
+     * An HTML page without anything it refers to, except the images it
+     * contains (data URIs).
+     *
+     * Written again tag by tag, with the attributes known to be harmless,
+     * for LibreOffice to have nothing to read in its own way: a reference
+     * can be hidden behind an encoding, a comment or a broken tag. It is
+     * ASCII, with character references: an encoding would have to be
+     * declared, and a declaration is one more thing to interpret.
+     *
+     * A DOM would be simpler, but libxml compares each attribute of a tag
+     * with all the others: a tag of 1 MB would take a minute.
+     *
+     * @param  resource  $target  where to write it
+     * @return bool whether there is a page
+     */
+    private static function writeHtmlWithoutReferences(string $html, $target): bool
+    {
+        if (trim($html) === '' || strlen($html) > self::HTML_MAX_BYTES || substr_count($html, '<') > self::HTML_MAX_TAGS) {
+            return false;
+        }
+
+        $html = self::decodeHtml($html);
+        $offset = 0;
+
+        while (($start = strpos($html, '<', $offset)) !== false) {
+            self::writeHtmlText($html, $offset, $start, $target);
+
+            if (preg_match('~<(/?)([a-z][^\s/>]*+)~iA', $html, $m, 0, $start) !== 1) {
+                // A comment, a declaration, or a mere "less than".
+                $close = match (true) {
+                    substr_compare($html, '<!--', $start, 4) === 0 => '-->',
+                    in_array($html[$start + 1] ?? '', ['!', '?', '/'], true) => '>',
+                    default => '<',
+                };
+                $end = strpos($html, $close, $start);
+                $offset = $end === false ? strlen($html) : $end + strlen($close);
+                fwrite($target, $close === '<' ? '&lt;' : '');
+
+                continue;
+            }
+
+            $name = strtolower($m[2]);
+            $offset = $start + strlen($m[0]);
+            $attributes = self::htmlAttributes($html, $offset);
+            $hidden = $m[1] === '' && in_array($name, self::HTML_HIDDEN_ELEMENTS, true);
+
+            if ($hidden) {
+                $end = preg_match("~</{$name}~i", $html, $closing, PREG_OFFSET_CAPTURE, $offset) === 1 ? $closing[0][1] : strlen($html);
+
+                if ($name === 'style') {
+                    $css = str_replace(['<!--', '-->'], '', substr($html, $offset, min($end - $offset, self::HTML_MAX_STYLE_BYTES)));
+                    fwrite($target, '<style>' . self::asciiHtml(self::cssWithoutUrls($css)) . '</style>');
+                }
+
+                $offset = $end;
+            } elseif (preg_match('/^[a-z][a-z0-9]*$/D', $name) === 1
+                && ! in_array($name, [...self::HTML_REMOVED_ELEMENTS, ...self::HTML_HIDDEN_ELEMENTS], true)
+            ) {
+                fwrite($target, '<' . $m[1] . $name . ($m[1] === '' ? self::closedHtmlAttributes($name, $attributes) : '') . '>');
+            }
+        }
+
+        self::writeHtmlText($html, $offset, strlen($html), $target);
+
+        return true;
+    }
+
+    /**
+     * An HTML page in UTF-8, whatever it says it is encoded in.
+     */
+    private static function decodeHtml(string $html): string
+    {
+        $encoding = self::csvEncoding($html);
+        $decoded = false;
+
+        // UTF-16 and UTF-8 are recognised, except that a page in an encoding
+        // made of ASCII characters only looks like UTF-8. A declaration that
+        // can be read as ASCII is not in UTF-16, whatever it says.
+        if (($encoding === 'Windows-1252' || mb_check_encoding($html, 'ASCII'))
+            && preg_match('/<meta[^>]+charset\s*+=\s*+["\']?\s*+(?!utf-?(?:16|32)|ucs|unicode)([\w.:-]++)/i', $html, $m) === 1
+        ) {
+            $decoded = function_exists('iconv') ? @iconv($m[1], 'UTF-8', $html) : false;
+            // Some bytes are wrong: only they are lost.
+            $encoding = preg_match('/^utf-?8$/i', $m[1]) === 1 ? 'UTF-8' : $encoding;
+        }
+
+        $html = $decoded !== false ? $decoded : mb_convert_encoding($html, 'UTF-8', $encoding);
+
+        return preg_replace('/^\xEF\xBB\xBF|[\x00-\x08\x0B\x0E-\x1F\x7F]/', '', $html) ?? '';
+    }
+
+    /**
+     * Writes the text of an HTML page between two offsets, a piece at a
+     * time: in character references it takes several times its size.
+     *
+     * @param  resource  $target
+     */
+    private static function writeHtmlText(string $html, int $offset, int $end, $target): void
+    {
+        while ($offset < $end) {
+            $length = min(65_536, $end - $offset);
+
+            // Not in the middle of a character. mb_strcut() may go through
+            // the page from its beginning each time.
+            while ($length > 1 && $offset + $length < $end && (ord($html[$offset + $length]) & 0xC0) === 0x80) {
+                $length--;
+            }
+
+            fwrite($target, self::asciiHtml(str_replace('>', '&gt;', substr($html, $offset, $length))));
+            $offset += $length;
+        }
+    }
+
+    private static function asciiHtml(string $html): string
+    {
+        return mb_encode_numericentity(mb_scrub($html, 'UTF-8'), [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8');
+    }
+
+    /**
+     * The attributes of a tag that may be kept, as they are written.
+     *
+     * @param  int  $offset  after the name of the tag, moved after the tag
+     * @return array<string, string>
+     */
+    private static function htmlAttributes(string $html, int &$offset): array
+    {
+        $attributes = [];
+        $pattern = '~[\s/]*+(?:(>)|([^\s/>][^\s/>=]*+)(?:\s*+=\s*+(?|"([^"]*+)"|\'([^\']*+)\'|([^\s>]*+)))?+)~A';
+
+        while (preg_match($pattern, $html, $m, 0, $offset) === 1) {
+            $offset += strlen($m[0]);
+
+            if ($m[1] === '>') {
+                return $attributes;
+            }
+
+            $name = strtolower($m[2] ?? '');
+
+            if (in_array($name, ['href', 'src', ...self::HTML_KEPT_ATTRIBUTES], true)) {
+                $attributes[$name] ??= $name === 'src' ? $m[3] ?? '' : substr($m[3] ?? '', 0, self::HTML_MAX_ATTRIBUTE_BYTES);
+            }
+        }
+
+        // The page ends within the tag.
+        $offset = strlen($html);
+
+        return $attributes;
+    }
+
+    /**
+     * Attributes of an element without what may refer to something.
+     *
+     * @param  array<string, string>  $attributes  as they are written in the page
+     */
+    private static function closedHtmlAttributes(string $element, array $attributes): string
+    {
+        $html = '';
+
+        foreach ($attributes as $name => $value) {
+            $value = html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $value = match ($name) {
+                // A link has to have an address to look like one.
+                'href' => $element === 'a' ? '#' : null,
+                'src' => preg_match('~^\s*data:image/(png|jpe?g|gif|bmp|webp)[;,]~i', $value) === 1 ? trim($value) : null,
+                'style' => self::cssWithoutUrls($value),
+                default => $value,
+            };
+
+            if ($value !== null) {
+                $html .= " {$name}=\"" . self::asciiHtml(htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')) . '"';
+            }
+        }
+
+        return $html;
+    }
+
+    /**
+     * A style sheet whose rules that load something are not valid any more.
+     * A backslash could spell them in another way, and "<" end the sheet.
+     */
+    private static function cssWithoutUrls(string $css): string
+    {
+        return preg_replace('/url\s*\(|@import|[\\\\<]/i', '_', $css) ?? '';
+    }
+
+    /**
+     * Import filter for a file, with its options where it has some; null
+     * when the extension is not one LibreOffice is used for.
+     */
+    private static function libreOfficeFilter(string $path, string $ext): ?string
+    {
+        $filter = self::LIBREOFFICE_FILTERS[$ext] ?? null;
+
+        if ($ext === 'doc' && self::isWord95($path)) {
+            return self::LIBREOFFICE_WORD_95_FILTER;
+        }
+
+        if ($filter === null || ! in_array($ext, ['csv', 'tsv'], true)) {
+            return $filter;
+        }
+
+        // Separator and quote as character codes, character set, first line,
+        // column formats, language, quoted cells as text, detection of
+        // special numbers. By default the first ones are a comma and
+        // Windows-1252 whatever the file; the last one has to be refused, or
+        // 3/4 becomes a date and 1e5 is shown as 1.00E+05.
+        return sprintf(
+            '%s:%d,34,%d,1,,0,false,false',
+            $filter,
+            ord(self::csvDelimiter($ext)),
+            self::LIBREOFFICE_CHARSETS[self::csvEncoding(self::readCsvSample($path) ?? '')],
         );
+    }
 
-        exec($cmd, $output, $exitCode);
+    /**
+     * Whether a .doc file was written by Word 6 or 95. LibreOffice tells
+     * them in the same way: Word 97 has a stream for its tables.
+     */
+    private static function isWord95(string $path): bool
+    {
+        // The reader keeps the file and a copy of its small streams.
+        $content = @filesize($path) <= self::WORD_95_MAX_BYTES ? self::readWithin($path, 4) : null;
 
-        if ($exitCode !== 0) {
-            self::cleanupDir($tmpDir);
-            self::cleanupDir($profileDir);
-
-            return null;
+        if ($content === null) {
+            return false;
         }
 
-        $pdfPath = $tmpDir . '/' . pathinfo($realPath, PATHINFO_FILENAME) . '.pdf';
-
-        if (! file_exists($pdfPath)) {
-            $pdfFiles = glob($tmpDir . '/*.pdf');
-            $pdfPath = $pdfFiles[0] ?? null;
+        try {
+            $file = new Ole2Reader($content);
+        } catch (ParserException) {
+            return false;
         }
 
-        if ($pdfPath === null || ! file_exists($pdfPath)) {
-            self::cleanupDir($tmpDir);
-            self::cleanupDir($profileDir);
-
-            return null;
-        }
-
-        $result = self::thumbnailFromPdf($pdfPath, $page, $maxW, $maxH, $quality);
-
-        self::cleanupDir($tmpDir);
-        self::cleanupDir($profileDir);
-
-        return $result;
+        return $file->hasStream('WordDocument', false)
+            && ! $file->hasStream('0Table', false)
+            && ! $file->hasStream('1Table', false);
     }
 
     /* =============================================================
@@ -1148,7 +2118,7 @@ final class ThumbnailGenerator
         $maxY = $h - self::PREVIEW_PADDING;
 
         foreach ($paragraphs as $para) {
-            $text = $para['text'];
+            $text = self::gdText($para['text']);
             $styleKey = $para['style'];
             $ps = $styles[$styleKey] ?? $styles['body'];
 
@@ -1183,40 +2153,93 @@ final class ThumbnailGenerator
         return self::gdToPngAndResize($img, $maxW, $maxH, $quality);
     }
 
+    private static function csvDelimiter(string $ext): string
+    {
+        return $ext === 'tsv' ? "\t" : ',';
+    }
+
+    /**
+     * The first rows of a CSV file, without the one a long file is cut in.
+     */
+    private static function readCsvSample(string $path): ?string
+    {
+        $sample = @file_get_contents($path, false, null, 0, self::CSV_SAMPLE_BYTES);
+
+        if ($sample === false || $sample === '') {
+            return null;
+        }
+
+        if (strlen($sample) < self::CSV_SAMPLE_BYTES) {
+            return $sample;
+        }
+
+        $end = max((int) strrpos($sample, "\n"), (int) strrpos($sample, "\r"));
+
+        // Without a line break the cut may be in the middle of a character,
+        // and the sample would not look like UTF-8 any more.
+        return $end > 0 ? substr($sample, 0, $end + 1) : mb_strcut($sample, 0, self::CSV_SAMPLE_BYTES - 1, 'UTF-8');
+    }
+
+    /**
+     * Encoding of a CSV file: what its byte order mark says, or UTF-8, or
+     * else Windows-1252 (what the CSV parser assumes as well).
+     *
+     * @return 'UTF-8'|'UTF-16LE'|'UTF-16BE'|'Windows-1252'
+     */
+    private static function csvEncoding(string $sample): string
+    {
+        return match (true) {
+            str_starts_with($sample, "\xFF\xFE") => 'UTF-16LE',
+            str_starts_with($sample, "\xFE\xFF") => 'UTF-16BE',
+            mb_check_encoding($sample, 'UTF-8') => 'UTF-8',
+            default => 'Windows-1252',
+        };
+    }
+
     /**
      * Native CSV/TSV preview when LibreOffice is not available.
      *
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
-    private static function renderCsvPreview(string $path, int $maxW, int $maxH, int $quality): ?array
+    private static function renderCsvPreview(string $path, string $ext, int $maxW, int $maxH, int $quality): ?array
     {
         if (! extension_loaded('gd')) {
             return null;
         }
 
-        $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-        $delimiter = $ext === 'tsv' ? "\t" : ',';
-        $content = @file_get_contents($path);
+        $sample = self::readCsvSample($path);
+        $stream = fopen('php://memory', 'r+');
 
-        if ($content === false || $content === '') {
+        if ($sample === null || $stream === false) {
             return null;
         }
 
-        $content = preg_replace('/^\xEF\xBB\xBF/', '', $content) ?? $content;
-        $lines = preg_split('/\r\n|\r|\n/', $content, self::GRID_MAX_ROWS + 1) ?: [];
+        $delimiter = self::csvDelimiter($ext);
+        $sample = mb_convert_encoding($sample, 'UTF-8', self::csvEncoding($sample));
+        $sample = preg_replace('/^\xEF\xBB\xBF/', '', $sample) ?? $sample;
+
+        // fgetcsv() does not end a record at a carriage return alone. A file
+        // that does may have a few line feeds, inside its cells.
+        if (preg_match_all('/\r(?!\n)/', $sample) > substr_count($sample, "\n")) {
+            $sample = str_replace("\r", "\n", $sample);
+        }
+
+        fwrite($stream, $sample);
+        rewind($stream);
+
         $rows = [];
         $maxCols = 0;
 
-        foreach ($lines as $line) {
-            $cells = str_getcsv($line, $delimiter);
-
-            if (count($cells) === 1 && trim($cells[0] ?? '') === '') {
+        while (count($rows) < self::GRID_MAX_ROWS && ($cells = fgetcsv($stream, 0, $delimiter, '"', '')) !== false) {
+            if (count($cells) === 1 && trim((string) $cells[0]) === '') {
                 continue;
             }
 
             $rows[] = array_map(static fn(?string $c): string => trim((string) $c), $cells);
             $maxCols = max($maxCols, count($cells));
         }
+
+        fclose($stream);
 
         if ($rows === []) {
             return null;
@@ -1271,7 +2294,7 @@ final class ThumbnailGenerator
                 $x = $gridLeft + $col * self::GRID_CELL_W;
                 imageline($img, $x, $y, $x, $y + self::GRID_CELL_H, $colors['border']);
 
-                $val = mb_substr($row[$col] ?? '', 0, self::GRID_CELL_CHARS);
+                $val = substr(strtr(self::gdText($row[$col] ?? '', self::GRID_CELL_BYTES), "\r\n\t", '   '), 0, self::GRID_CELL_CHARS);
                 imagestring($img, 1, $x + 3, $y + 4, $val, $ri === 0 ? $colors['fg'] : $colors['muted']);
             }
 
@@ -1287,6 +2310,59 @@ final class ThumbnailGenerator
     /* =============================================================
      | GD helpers
      |============================================================= */
+
+    /**
+     * Decode an image, null when it cannot be done: no GD, not a format GD
+     * reads, or a canvas that does not fit in memory.
+     *
+     * The size is read from the header first, because GD allocates the
+     * canvas an image declares before it looks at the pixels. Data whose
+     * header says nothing is refused for that reason: the only format GD
+     * decodes and getimagesize() ignores is its own dump (GD2), which
+     * declares a size like any other.
+     */
+    private static function decodeImage(string $imageData): ?\GdImage
+    {
+        if (! function_exists('imagecreatefromstring')) {
+            return null;
+        }
+
+        $size = @getimagesizefromstring($imageData);
+
+        if ($size === false || ! ImageSource::canDecode($size[0], $size[1])) {
+            return null;
+        }
+
+        $image = @imagecreatefromstring($imageData);
+
+        return $image !== false ? $image : null;
+    }
+
+    /**
+     * A text as GD draws it: one byte for each character, in the encoding
+     * of its fonts. To be converted before the text is cut or wrapped, but
+     * no more of it than can be drawn: $maxBytes is what is looked at.
+     */
+    private static function gdText(string $text, int $maxBytes = self::PREVIEW_MAX_TEXT_BYTES): string
+    {
+        $text = mb_strcut($text, 0, $maxBytes, 'UTF-8');
+
+        // Text of a PDF or a CSV file, which is UTF-8 or nearly always this.
+        if (! mb_check_encoding($text, 'UTF-8')) {
+            $text = mb_convert_encoding($text, 'UTF-8', 'Windows-1252');
+        }
+
+        // Combining accents and characters that are not drawn (soft hyphens…).
+        $text = preg_replace('/[\p{Mn}\p{Cf}]+/u', '', $text) ?? $text;
+        $previous = mb_substitute_character();
+        mb_substitute_character(ord('?'));
+
+        try {
+            return mb_convert_encoding(strtr($text, self::GD_SUBSTITUTES), 'ISO-8859-2', 'UTF-8');
+        } finally {
+            mb_substitute_character($previous);
+        }
+    }
 
     /**
      * Create a GD canvas with a header bar, border, and optional badge label.
@@ -1342,7 +2418,7 @@ final class ThumbnailGenerator
         $c = imagecolorallocate($img, $r, $g, $b);
 
         if ($c === false) {
-            throw new \RuntimeException('GD color allocation failed.');
+            throw new PaperdocException('GD color allocation failed.');
         }
 
         return $c;
@@ -1359,7 +2435,7 @@ final class ThumbnailGenerator
         $c = imagecolorallocatealpha($img, $r, $g, $b, $alpha);
 
         if ($c === false) {
-            throw new \RuntimeException('GD color allocation failed.');
+            throw new PaperdocException('GD color allocation failed.');
         }
 
         return $c;
@@ -1417,9 +2493,9 @@ final class ThumbnailGenerator
     }
 
     /**
-     * Open a ZIP, read a single entry, close.
+     * Open a ZIP, read a single XML part, close.
      */
-    private static function readFromZip(string $path, string $entry): ?string
+    private static function readXmlFromZip(string $path, string $entry): ?\DOMDocument
     {
         $zip = self::openZip($path);
 
@@ -1427,21 +2503,54 @@ final class ThumbnailGenerator
             return null;
         }
 
-        $data = $zip->getFromName($entry);
+        $dom = self::readXmlEntry($zip, $entry);
         $zip->close();
 
-        return ($data !== false && $data !== '') ? $data : null;
+        return $dom;
     }
 
     /**
-     * Convert an Excel cell reference (e.g. "B3") to a 0-based column index.
+     * An XML part of a package, null when it is missing, larger than what
+     * may be read, or not one that a package may contain.
      */
-    private static function columnIndex(string $ref): int
+    private static function readXmlEntry(\ZipArchive $zip, string $entry): ?\DOMDocument
+    {
+        try {
+            return Archive::xml($zip, $entry);
+        } catch (ParserException) {
+            return null;
+        }
+    }
+
+    /**
+     * An entry of a package, null when it is missing, empty or larger than
+     * what may be read.
+     */
+    private static function readEntry(\ZipArchive $zip, string $entry): ?string
+    {
+        try {
+            $data = Archive::read($zip, $entry);
+        } catch (ParserException) {
+            return null;
+        }
+
+        return $data !== '' ? $data : null;
+    }
+
+    /**
+     * Convert an Excel cell reference (e.g. "B3") to a 0-based column index,
+     * null beyond three letters (the last column of a worksheet is XFD).
+     */
+    private static function columnIndex(string $ref): ?int
     {
         $letters = preg_replace('/[^A-Z]/i', '', strtoupper($ref)) ?? '';
 
         if ($letters === '') {
             return 0;
+        }
+
+        if (strlen($letters) > 3) {
+            return null;
         }
 
         $index = 0;
@@ -1501,37 +2610,81 @@ final class ThumbnailGenerator
 
         $src = $image->getSrc();
 
-        if ($src !== '' && file_exists($src) && is_file($src)) {
-            $data = file_get_contents($src);
-
-            return $data !== false ? $data : null;
-        }
-
-        return null;
+        return $src !== '' ? ImageSource::read($src) : null;
     }
 
     private static function detectMimeType(string $data): string
     {
-        $finfo = new \finfo(FILEINFO_MIME_TYPE);
-        $mime = $finfo->buffer($data);
+        $mime = class_exists(\finfo::class) ? (new \finfo(FILEINFO_MIME_TYPE))->buffer($data) : false;
 
-        return $mime !== false ? $mime : 'image/png';
+        return $mime !== false ? $mime : (ImageSource::mimeType($data) ?? 'image/png');
     }
 
     /**
+     * Path of the first of these programs that is installed and can be run.
+     *
      * @param  string[]  $names
      */
     private static function findBinary(array $names): ?string
     {
-        foreach ($names as $name) {
-            $path = trim((string) shell_exec(sprintf('which %s 2>/dev/null', escapeshellarg($name))));
+        // A function named in disable_functions does not exist, and without
+        // this one a program that is installed cannot be started.
+        if (! function_exists('exec')) {
+            return null;
+        }
 
-            if ($path !== '' && is_executable($path)) {
-                return $path;
+        // PHP-FPM clears the environment of its workers by default.
+        $path = getenv('PATH');
+        $directories = explode(PATH_SEPARATOR, is_string($path) && $path !== '' ? $path : self::DEFAULT_PATH);
+
+        foreach ($names as $name) {
+            foreach ($directories as $directory) {
+                $binary = $directory . '/' . $name;
+
+                if ($directory !== '' && @is_file($binary) && @is_executable($binary)) {
+                    return $binary;
+                }
             }
         }
 
         return null;
+    }
+
+    /**
+     * Runs a converter; false when it fails, or does not finish in time: a
+     * document can keep one busy for ever, and exec() would wait for it.
+     */
+    private static function run(string $command): bool
+    {
+        if (self::$timeout > 0 && ProcessPool::isSupported()) {
+            $pool = new ProcessPool(1, self::$timeout, false);
+            $pool->submit($command, 'converter');
+            $pool->run();
+
+            return $pool->getExitCodes()['converter'] === 0;
+        }
+
+        exec($command, result_code: $exitCode);
+
+        return $exitCode === 0;
+    }
+
+    /**
+     * The content of a file, null when it cannot be read or is larger than
+     * a fraction of the memory left.
+     */
+    private static function readWithin(string $path, int $fraction): ?string
+    {
+        $size = @filesize($path);
+        $available = Memory::available();
+
+        if ($size === false || ($available !== null && $size > intdiv($available, $fraction))) {
+            return null;
+        }
+
+        $content = @file_get_contents($path);
+
+        return $content !== false ? $content : null;
     }
 
     private static function tempPath(string $ext): string

@@ -15,7 +15,7 @@ class DocxRunningElementsTest extends TestCase
     /** @return array<string, string> part name => xml */
     private function unzip(string $docx): array
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'pd_hf_') . '.docx';
+        $tmp = sys_get_temp_dir() . '/' . uniqid('pd_hf_', true) . '.docx';
         file_put_contents($tmp, $docx);
         $zip = new \ZipArchive();
         $zip->open($tmp);

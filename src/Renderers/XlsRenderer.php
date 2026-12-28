@@ -6,8 +6,9 @@ namespace Paperdoc\Renderers;
 
 use Paperdoc\Contracts\DocumentInterface;
 use Paperdoc\Document\{Paragraph, Table};
-use Paperdoc\Support\Cast;
+use Paperdoc\Exceptions\RendererException;
 use Paperdoc\Support\Ole2\Ole2Writer;
+use Paperdoc\Support\Spreadsheet\{CellValue, SheetNames};
 
 /**
  * Renderer XLS natif (Excel 97-2003 BIFF8).
@@ -28,35 +29,44 @@ class XlsRenderer extends AbstractRenderer
     private const RECORD_BOUNDSHEET = 0x0085;
     private const RECORD_DIMENSION  = 0x0200;
     private const RECORD_SST        = 0x00FC;
+    private const RECORD_CONTINUE   = 0x003C;
     private const RECORD_LABELSST   = 0x00FD;
     private const RECORD_NUMBER     = 0x0203;
+
+    /** Largest payload of a record ([MS-XLS] 2.1.4); its length is a 16-bit field. */
+    private const MAX_RECORD_DATA = 8224;
+
+    /** Rows of a BIFF8 sheet: the row index of a cell is a 16-bit field. */
+    private const MAX_ROWS = 65536;
+
+    /** Columns of a BIFF8 sheet (A to IV). */
+    private const MAX_COLUMNS = 256;
+
+    /** Characters (UTF-16 code units) Excel accepts in one cell. */
+    private const MAX_CELL_LENGTH = 32767;
+
 
     public function getFormat(): string { return 'xls'; }
 
     public function render(DocumentInterface $document): string
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'paperdoc_xls_');
-
-        try {
-            $this->buildXls($document, $tmp);
-
-            return file_get_contents($tmp) ?: '';
-        } finally {
-            @unlink($tmp);
-        }
+        return $this->buildXls($document);
     }
 
     public function save(DocumentInterface $document, string $filename): void
     {
         $this->ensureDirectoryWritable($filename);
-        $this->buildXls($document, $filename);
+        $this->writeFile($filename, $this->buildXls($document));
     }
 
     /* =============================================================
      | Builder
      |============================================================= */
 
-    private function buildXls(DocumentInterface $document, string $filename): void
+    /**
+     * @throws RendererException
+     */
+    private function buildXls(DocumentInterface $document): string
     {
         $sheets = $this->collectSheets($document);
         $sst    = $this->buildSst($sheets);
@@ -70,7 +80,7 @@ class XlsRenderer extends AbstractRenderer
         $writer = new Ole2Writer();
         $writer->addStream('Workbook', $workbook);
 
-        file_put_contents($filename, $writer->build());
+        return $writer->build();
     }
 
     /* =============================================================
@@ -79,20 +89,26 @@ class XlsRenderer extends AbstractRenderer
 
     /**
      * @return array<int, array{name: string, rows: array<int, array<int, string>>}>
+     *
+     * @throws RendererException
      */
     private function collectSheets(DocumentInterface $document): array
     {
         $sheets = [];
+        $names = new SheetNames();
 
         foreach ($document->getSections() as $section) {
             $rows = [];
 
-            foreach ($section->getElements() as $element) {
+            // A sheet has rows and nothing else: headings, list items,
+            // code lines and quoted paragraphs each take one, like
+            // paragraphs do.
+            foreach ($this->flattenBlocks($section->getElements()) as $element) {
                 if ($element instanceof Table) {
                     foreach ($element->getRows() as $row) {
                         $cells = [];
                         foreach ($row->getCells() as $cell) {
-                            $cells[] = $cell->getPlainText();
+                            $cells[] = $this->textOfCell($cell);
                         }
                         $rows[] = $cells;
                     }
@@ -105,8 +121,8 @@ class XlsRenderer extends AbstractRenderer
             }
 
             if (! empty($rows)) {
-                $name = $section->getName() ?: 'Sheet' . (count($sheets) + 1);
-                $name = substr(Cast::asString(preg_replace('/[\\\\\/\?\*\[\]:]+/', '_', $name), $name), 0, 31);
+                $name = $names->add($section->getName(), count($sheets) + 1);
+                $this->assertSheetFits($name, $rows);
                 $sheets[] = ['name' => $name, 'rows' => $rows];
             }
         }
@@ -118,6 +134,54 @@ class XlsRenderer extends AbstractRenderer
         return $sheets;
     }
 
+    /**
+     * Refuses what a BIFF8 sheet cannot hold. Its row, column and length
+     * fields are 16 bits wide (8 for the column of some records): written
+     * anyway, a value beyond them wraps around, and row 65 537 silently
+     * replaces row 1.
+     *
+     * @param array<int, array<int, string>> $rows
+     *
+     * @throws RendererException
+     */
+    private function assertSheetFits(string $name, array $rows): void
+    {
+        if (count($rows) > self::MAX_ROWS) {
+            throw RendererException::forFormat('xls', sprintf(
+                'sheet "%s" has %d rows, the format holds %d per sheet',
+                $name,
+                count($rows),
+                self::MAX_ROWS,
+            ));
+        }
+
+        foreach ($rows as $rowIdx => $row) {
+            if (count($row) > self::MAX_COLUMNS) {
+                throw RendererException::forFormat('xls', sprintf(
+                    'row %d of sheet "%s" has %d cells, the format holds %d columns',
+                    $rowIdx + 1,
+                    $name,
+                    count($row),
+                    self::MAX_COLUMNS,
+                ));
+            }
+
+            foreach ($row as $value) {
+                // UTF-8 never takes fewer bytes than UTF-16 takes code
+                // units: only a long text needs to be measured.
+                if (strlen($value) > self::MAX_CELL_LENGTH && $this->utf16Length($value) > self::MAX_CELL_LENGTH) {
+                    throw RendererException::forFormat('xls', sprintf(
+                        'a cell in row %d of sheet "%s" has %d characters, the format holds %d per cell',
+                        $rowIdx + 1,
+                        $name,
+                        $this->utf16Length($value),
+                        self::MAX_CELL_LENGTH,
+                    ));
+                }
+            }
+        }
+    }
+
     /* =============================================================
      | SST (Shared String Table)
      |============================================================= */
@@ -126,19 +190,19 @@ class XlsRenderer extends AbstractRenderer
      * Build SST index map: unique string → SST index.
      *
      * @param array<int, array{name: string, rows: array<int, array<int, string>>}> $sheets
-     * @return array{strings: list<string>, index: array<string, int>}
+     * @return array{strings: list<string>, index: array<int|string, int>}
      */
     private function buildSst(array $sheets): array
     {
         /** @var list<string> $strings */
         $strings = [];
-        /** @var array<string, int> $index */
+        /** @var array<int|string, int> $index (PHP turns the key "12" into the integer 12) */
         $index   = [];
 
         foreach ($sheets as $sheet) {
             foreach ($sheet['rows'] as $row) {
                 foreach ($row as $value) {
-                    if (! is_numeric($value) && ! isset($index[$value])) {
+                    if (! CellValue::isNumber($value) && ! isset($index[$value])) {
                         $index[$value] = count($strings);
                         $strings[] = $value;
                     }
@@ -155,7 +219,7 @@ class XlsRenderer extends AbstractRenderer
 
     /**
      * @param array<int, array{name: string, rows: array<int, array<int, string>>}> $sheets
-     * @param array{strings: list<string>, index: array<string, int>} $sst
+     * @param array{strings: list<string>, index: array<int|string, int>} $sst
      */
     private function buildWorkbookGlobals(array $sheets, array $sst): string
     {
@@ -230,21 +294,14 @@ class XlsRenderer extends AbstractRenderer
         foreach ($sheets as $sheet) {
             foreach ($sheet['rows'] as $row) {
                 foreach ($row as $value) {
-                    if (! is_numeric($value)) {
+                    if (! CellValue::isNumber($value)) {
                         $totalRefs++;
                     }
                 }
             }
         }
 
-        $sstPayload  = pack('V', $totalRefs);
-        $sstPayload .= pack('V', count($sst['strings']));
-
-        foreach ($sst['strings'] as $str) {
-            $sstPayload .= $this->biffUnicodeString($str);
-        }
-
-        $data .= $this->biffRecord(self::RECORD_SST, $sstPayload);
+        $data .= $this->buildSstRecords($sst['strings'], $totalRefs);
 
         // EOF
         $data .= $this->biffRecord(self::RECORD_EOF, '');
@@ -268,7 +325,7 @@ class XlsRenderer extends AbstractRenderer
 
     /**
      * @param array{name: string, rows: array<int, array<int, string>>} $sheet
-     * @param array{strings: list<string>, index: array<string, int>} $sst
+     * @param array{strings: list<string>, index: array<int|string, int>} $sst
      */
     private function buildSheet(array $sheet, array $sst): string
     {
@@ -298,7 +355,7 @@ class XlsRenderer extends AbstractRenderer
         // Cell records
         foreach ($rows as $rowIdx => $cells) {
             foreach ($cells as $colIdx => $value) {
-                if (is_numeric($value)) {
+                if (CellValue::isNumber($value)) {
                     // NUMBER record
                     $data .= $this->biffRecord(self::RECORD_NUMBER,
                         pack('v', $rowIdx)
@@ -329,9 +386,88 @@ class XlsRenderer extends AbstractRenderer
      | BIFF8 Helpers
      |============================================================= */
 
+    /**
+     * @throws RendererException
+     */
     private function biffRecord(int $type, string $data): string
     {
+        // Past the limit a reader rejects the record; past 65 535 bytes
+        // the length wraps around and every following record is read
+        // from the wrong place.
+        if (strlen($data) > self::MAX_RECORD_DATA) {
+            throw RendererException::forFormat('xls', sprintf(
+                'record 0x%04X of %d bytes exceeds the %d bytes of a BIFF8 record',
+                $type,
+                strlen($data),
+                self::MAX_RECORD_DATA,
+            ));
+        }
+
         return pack('v', $type) . pack('v', strlen($data)) . $data;
+    }
+
+    /**
+     * The shared string table: an SST record followed by as many
+     * CONTINUE records as the strings need ([MS-XLS] 2.4.265).
+     *
+     * A record may end between two strings or inside the characters of
+     * one, never inside the 3-byte header of a string; characters that
+     * resume in the next record are preceded by their option byte again
+     * ([MS-XLS] 2.5.293).
+     *
+     * @param list<string> $strings
+     *
+     * @throws RendererException
+     */
+    private function buildSstRecords(array $strings, int $totalRefs): string
+    {
+        $records = '';
+        $type    = self::RECORD_SST;
+        $payload = pack('V', $totalRefs) . pack('V', count($strings));
+
+        foreach ($strings as $str) {
+            $isAscii = mb_check_encoding($str, 'ASCII');
+            $chars   = $isAscii ? $str : mb_convert_encoding($str, 'UTF-16LE', 'UTF-8');
+            $unit    = $isAscii ? 1 : 2;
+            $flags   = pack('C', $isAscii ? 0x00 : 0x01);
+            $length  = strlen($chars);
+
+            // Room for the header and the first character, which takes 4
+            // bytes when it is a surrogate pair.
+            if (strlen($payload) + 3 + min($length, $isAscii ? 1 : 4) > self::MAX_RECORD_DATA) {
+                $records .= $this->biffRecord($type, $payload);
+                $type     = self::RECORD_CONTINUE;
+                $payload  = '';
+            }
+
+            // The length is a number of UTF-16 code units, not of
+            // characters: an emoji counts for two.
+            $payload .= pack('v', intdiv($length, $unit)) . $flags;
+
+            for ($offset = 0; $offset < $length;) {
+                $room  = self::MAX_RECORD_DATA - strlen($payload);
+                $room -= $room % $unit;
+
+                // The two halves of a surrogate pair stay in one record.
+                if ($unit === 2 && $room >= 2 && $offset + $room < $length
+                    && (ord($chars[$offset + $room - 1]) & 0xFC) === 0xD8) {
+                    $room -= 2;
+                }
+
+                if ($room <= 0) {
+                    $records .= $this->biffRecord($type, $payload);
+                    $type     = self::RECORD_CONTINUE;
+                    $payload  = $flags;
+
+                    continue;
+                }
+
+                $payload .= substr($chars, $offset, $room);
+                $offset  += $room;
+            }
+        }
+
+        return $records . $this->biffRecord($type, $payload);
     }
 
     /**
@@ -348,23 +484,15 @@ class XlsRenderer extends AbstractRenderer
 
         $utf16 = mb_convert_encoding($str, 'UTF-16LE', 'UTF-8');
 
-        return pack('C', mb_strlen($str)) . pack('C', 0x01) . $utf16;
+        return pack('C', intdiv(strlen($utf16), 2)) . pack('C', 0x01) . $utf16;
     }
 
     /**
-     * BIFF8 Unicode string for SST entries.
-     * Format: charCount(2 bytes) + flags(1 byte) + chars
+     * Length of a text in UTF-16 code units, the unit of every length
+     * field of the format.
      */
-    private function biffUnicodeString(string $str): string
+    private function utf16Length(string $str): int
     {
-        $mbLen = mb_strlen($str, 'UTF-8');
-
-        if (mb_check_encoding($str, 'ASCII')) {
-            return pack('v', $mbLen) . pack('C', 0x00) . $str;
-        }
-
-        $utf16 = mb_convert_encoding($str, 'UTF-16LE', 'UTF-8');
-
-        return pack('v', $mbLen) . pack('C', 0x01) . $utf16;
+        return intdiv(strlen(mb_convert_encoding($str, 'UTF-16LE', 'UTF-8')), 2);
     }
 }

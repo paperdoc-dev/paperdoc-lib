@@ -9,6 +9,9 @@ class PostProcessingPipeline
     /** @var list<PostProcessorInterface> */
     private array $layers = [];
 
+    /** @var array<string, mixed> */
+    private array $context = [];
+
     public function addLayer(PostProcessorInterface $layer): self
     {
         $this->layers[] = $layer;
@@ -28,6 +31,8 @@ class PostProcessingPipeline
             $text = $layer->process($text, $context);
         }
 
+        $this->context = $context;
+
         return $text;
     }
 
@@ -37,9 +42,13 @@ class PostProcessingPipeline
         return $this->layers;
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * What the layers found during the last process() call ('entities', 'structure', 'corrections'…).
+     *
+     * @return array<string, mixed>
+     */
     public function getContext(): array
     {
-        return [];
+        return $this->context;
     }
 }

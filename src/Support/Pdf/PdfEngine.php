@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Paperdoc\Support\Pdf;
 
 use Paperdoc\Document\Style\PdfProtection;
+use Paperdoc\Exceptions\RendererException;
+use Paperdoc\Support\Color;
+use Paperdoc\Support\ImageSource;
 use Paperdoc\Support\Text\ArabicShaper;
 use Paperdoc\Support\Text\Bidi;
 
@@ -19,6 +22,19 @@ class PdfEngine
 {
     /** @var PdfObject[] */
     private array $objects = [];
+
+    /**
+     * Stream objects, kept as raw payloads until the file is assembled.
+     *
+     * A stream is encrypted with a key derived from the protection in
+     * force when output() runs; pages are flushed and images registered
+     * long before that, possibly before setProtection() was even called.
+     * `head` and `tail` are the dictionary text around the /Length value,
+     * `eol` what separates the payload from `endstream`.
+     *
+     * @var array<int, array{head: string, tail: string, data: string, eol: string}>
+     */
+    private array $streams = [];
 
     private int $objectCounter = 0;
 
@@ -82,10 +98,28 @@ class PdfEngine
      */
     private array $embeddedFontGlyphs = [];
 
+    /**
+     * Chasse des caractères déjà mesurés, par police embarquée. La mesure
+     * est l'opération la plus répétée de la mise en lignes.
+     *
+     * @var array<string, array<int, int>>
+     */
+    private array $embeddedFontWidths = [];
+
     /** @var array<string, int> alias => numéro d'objet Type0 à remplir */
     private array $pendingEmbeddedFonts = [];
 
-    /** @var array<string, int> Image hash => object number */
+    /**
+     * Objets dépendants d'une police embarquée, par alias : CIDFont,
+     * FontDescriptor, programme de police, CMap ToUnicode. Attribués une
+     * fois pour que chaque output() réécrive les mêmes objets au lieu
+     * d'en empiler de nouveaux.
+     *
+     * @var array<string, array{int, int, int, int}>
+     */
+    private array $embeddedFontObjects = [];
+
+    /** @var array<string, int> Image hash (of the path, or `data:` and the hash of the bytes) => object number */
     private array $images = [];
 
     /** @var array<string, string> Image hash => PDF reference */
@@ -130,11 +164,14 @@ class PdfEngine
     /**
      * Named internal destinations: anchor name => 0-based page index
      * and the Y coordinate (PDF bottom-left) the viewport should
-     * scroll to.
+     * scroll to. `order` numbers the registrations: a name registered
+     * again keeps its place in the array.
      *
-     * @var array<string, array{page: int, y: float}>
+     * @var array<string, array{page: int, y: float, order: int}>
      */
     private array $anchors = [];
+
+    private int $anchorRegistrations = 0;
 
     /**
      * Flat list of document outline (bookmarks panel) entries in
@@ -148,6 +185,11 @@ class PdfEngine
     private bool $decoUnderline = false;
     private bool $decoStrikethrough = false;
     private ?string $decoHighlight = null;
+
+    /** Base direction imposed by {@see setParagraphDirection()}. */
+    private ?bool $paragraphIsRtl = null;
+
+    private bool $keepLeadingSpaces = false;
 
     /** @var array<string, array{obj: int, ref: string}> */
     private array $extGStates = [];
@@ -189,6 +231,9 @@ class PdfEngine
     private int $currentColumn = 0;
     private float $columnTopY = 0.0;
 
+    /** Where the lowest of the columns already left on this page ends. */
+    private float $columnsLowestY = INF;
+
     /**
      * Coarse per-font average width fallback (1000em units), used only
      * when neither a per-glyph table from {@see Core14Widths::FONTS}
@@ -213,6 +258,35 @@ class PdfEngine
         'Symbol' => 500,
         'ZapfDingbats' => 800,
     ];
+
+    /**
+     * Characters missing from WinAnsi that have an exact stand-in there:
+     * spaces of another width, hyphens and dashes. The other missing
+     * characters are drawn as "?" so that the loss is visible, but a "?"
+     * in the middle of "1 234,50 €" (whose thousands separator is
+     * U+202F for ICU) is a loss of its own making. The spaces that forbid
+     * a line break stay no-break spaces.
+     */
+    private const WINANSI_STAND_INS = [
+        "\u{202F}" => "\u{A0}", "\u{2007}" => "\u{A0}",
+        "\u{2000}" => ' ', "\u{2001}" => ' ', "\u{2002}" => ' ', "\u{2003}" => ' ', "\u{2004}" => ' ',
+        "\u{2005}" => ' ', "\u{2006}" => ' ', "\u{2008}" => ' ', "\u{2009}" => ' ', "\u{200A}" => ' ',
+        "\u{205F}" => ' ', "\u{3000}" => ' ',
+        "\u{2010}" => '-', "\u{2011}" => '-', "\u{2012}" => '-', "\u{2212}" => '-',
+        "\u{2015}" => "\u{2014}",
+    ];
+
+    /**
+     * Characters that act on the text around them and have no appearance
+     * of their own: control codes, soft hyphen, zero-width space and
+     * joiners, directional marks, variation selectors, byte order mark.
+     * A font draws them as a box, a hyphen or a bar.
+     */
+    private const INVISIBLE_CHARACTERS = '/[\x{00}-\x{08}\x{0E}-\x{1F}\x{7F}\x{AD}\x{034F}\x{061C}\x{180E}'
+        . '\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{206F}\x{FE00}-\x{FE0F}\x{FEFF}\x{E0000}-\x{E01EF}]/u';
+
+    /** Spaces a tab is worth: a PDF has no tab stops. */
+    private const TAB = '    ';
 
     public function __construct(
         float $pageWidth = 595.28,
@@ -252,7 +326,15 @@ class PdfEngine
     public function setKeywords(string $keywords): void { $this->keywords = $keywords; }
     public function setCreationDate(?\DateTimeInterface $date): void { $this->creationDate = $date; }
     public function setModificationDate(?\DateTimeInterface $date): void { $this->modificationDate = $date; }
-    public function setProtection(?PdfProtection $protection): void { $this->protection = $protection?->isEnabled() ? $protection : null; }
+    public function setProtection(?PdfProtection $protection): void
+    {
+        $this->protection = $protection?->isEnabled() ? $protection : null;
+
+        // The handler (and the file identifier its key is derived from)
+        // belongs to one protection: output() builds a new one.
+        $this->security = null;
+        $this->fileId = null;
+    }
 
     /* -------------------------------------------------------------
      | Links, anchors & outline (v1.0.0)
@@ -302,6 +384,34 @@ class PdfEngine
     }
 
     /**
+     * Base direction of the paragraph the next texts belong to: true =
+     * right-to-left, false = left-to-right, null (default) = deduced from
+     * each text.
+     *
+     * A paragraph has ONE direction, that of its first strong character
+     * (UAX #9, P2/P3). The writeWrapped…() methods find it by themselves
+     * when they are given the whole paragraph. A caller that draws it in
+     * several calls — one per run, one per line of a table cell — is the
+     * only one to know it: pass {@see Bidi::paragraphDirection()} of the
+     * complete text before the first call, null after the last.
+     */
+    public function setParagraphDirection(?bool $rightToLeft): void
+    {
+        $this->paragraphIsRtl = $rightToLeft;
+    }
+
+    /**
+     * Keep the spaces a text starts with when it is wrapped, as source
+     * code needs. By default they are only kept after a line break inside
+     * the text: at the very beginning they are usually the space between
+     * two runs of a sentence, and would indent the line.
+     */
+    public function setKeepLeadingSpaces(bool $keep): void
+    {
+        $this->keepLeadingSpaces = $keep;
+    }
+
+    /**
      * Draws a rotated, semi-transparent text centred on the current
      * page — used for document watermarks. Call once per page, right
      * after the page background so it sits under the body content.
@@ -320,7 +430,7 @@ class PdfEngine
 
         $gsRef   = $this->ensureExtGState(max(0.0, min(1.0, $opacity)));
         $fontRef = $this->ensureFont($fontName);
-        [$r, $g, $b] = $this->hexToRgb($color);
+        [$r, $g, $b] = $this->colorToRgb($color);
 
         $rad = deg2rad($angleDegrees);
         $cos = cos($rad);
@@ -329,7 +439,7 @@ class PdfEngine
 
         $this->currentPageContent .= "q\n{$gsRef} gs\n";
         $this->currentPageContent .= sprintf(
-            "%.4f %.4f %.4f %.4f %.2f %.2f cm\n",
+            "%.4F %.4F %.4F %.4F %.2F %.2F cm\n",
             $cos,
             $sin,
             -$sin,
@@ -338,22 +448,22 @@ class PdfEngine
             $this->pageHeight / 2.0,
         );
         $this->currentPageContent .= "BT\n";
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f rg\n", $r, $g, $b);
-        $this->currentPageContent .= sprintf("%s %.1f Tf\n", $fontRef, $fontSize);
-        $this->currentPageContent .= sprintf("%.2f %.2f Td\n", -$width / 2.0, -$fontSize / 3.0);
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F rg\n", $r, $g, $b);
+        $this->currentPageContent .= sprintf("%s %.1F Tf\n", $fontRef, $fontSize);
+        $this->currentPageContent .= sprintf("%.2F %.2F Td\n", -$width / 2.0, -$fontSize / 3.0);
         $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($text, $fontName));
         $this->currentPageContent .= "ET\nQ\n";
     }
 
     private function ensureExtGState(float $alpha): string
     {
-        $key = 'gs_' . sprintf('%.2f', $alpha);
+        $key = 'gs_' . sprintf('%.2F', $alpha);
 
         if (! isset($this->extGStates[$key])) {
             $objNum = $this->allocateObject();
             $ref = '/GS' . (++$this->gsCounter);
             $this->objects[$objNum] = new PdfObject($objNum, sprintf(
-                '<< /Type /ExtGState /ca %.2f /CA %.2f >>',
+                '<< /Type /ExtGState /ca %.2F /CA %.2F >>',
                 $alpha,
                 $alpha,
             ));
@@ -376,8 +486,9 @@ class PdfEngine
         }
 
         $this->anchors[$name] = [
-            'page' => count($this->pageObjects),
-            'y'    => $y ?? min($this->pageHeight, $this->cursorY + 14.0),
+            'page'  => count($this->pageObjects),
+            'y'     => $y ?? min($this->pageHeight, $this->cursorY + 14.0),
+            'order' => $this->anchorRegistrations++,
         ];
     }
 
@@ -444,6 +555,7 @@ class PdfEngine
         $this->columnGap = max(0.0, $gap);
         $this->currentColumn = 0;
         $this->columnTopY = $this->pageHeight - $this->marginTop;
+        $this->columnsLowestY = INF;
         $this->cursorX = $this->getColumnOriginX();
     }
 
@@ -481,6 +593,7 @@ class PdfEngine
         $this->currentPageContent = '';
         $this->currentColumn = 0;
         $this->columnTopY = $this->pageHeight - $this->marginTop;
+        $this->columnsLowestY = INF;
         $this->cursorX = $this->getColumnOriginX();
         $this->cursorY = $this->columnTopY;
         $this->reservedBottom = 0.0;
@@ -519,6 +632,7 @@ class PdfEngine
         $this->cursorY = $this->pageHeight - $this->marginTop;
         $this->currentColumn = 0;
         $this->columnTopY = $this->cursorY;
+        $this->columnsLowestY = INF;
         $this->reservedBottom = 0.0;
     }
 
@@ -581,6 +695,7 @@ class PdfEngine
     public function advanceColumnOrPage(): void
     {
         if ($this->columnCount > 1 && $this->currentColumn < $this->columnCount - 1) {
+            $this->columnsLowestY = min($this->columnsLowestY, $this->cursorY);
             $this->currentColumn++;
             $this->cursorX = $this->getColumnOriginX();
             $this->cursorY = $this->columnTopY;
@@ -589,6 +704,26 @@ class PdfEngine
         }
 
         $this->newPage();
+    }
+
+    /**
+     * Ends the column flow at the height reached so far: the cursor goes
+     * below the lowest column of the page, and the columns start again
+     * from there. Call it before AND after a block drawn over the full
+     * content width (table, image, rule), which would otherwise cover the
+     * columns already filled. Does nothing outside a multi-column flow.
+     */
+    public function closeColumns(): void
+    {
+        if ($this->columnCount <= 1) {
+            return;
+        }
+
+        $this->cursorY = min($this->cursorY, $this->columnsLowestY);
+        $this->currentColumn = 0;
+        $this->cursorX = $this->getColumnOriginX();
+        $this->columnTopY = $this->cursorY;
+        $this->columnsLowestY = INF;
     }
 
     /* -------------------------------------------------------------
@@ -626,12 +761,39 @@ class PdfEngine
      */
     public function drawPageBackgroundImage(string $path, string $size = 'cover'): void
     {
-        [$iw, $ih] = $this->getImageNaturalSize($path);
+        $this->paintPageBackground(
+            fn (float $x, float $y, float $w, float $h) => $this->drawImage($path, $x, $y, $w, $h),
+            $this->getImageNaturalSize($path),
+            $size,
+        );
+    }
+
+    /**
+     * Same as {@see drawPageBackgroundImage()} for an image held in memory.
+     */
+    public function drawPageBackgroundImageData(string $bytes, string $size = 'cover'): void
+    {
+        $info = @getimagesizefromstring($bytes);
+
+        $this->paintPageBackground(
+            fn (float $x, float $y, float $w, float $h) => $this->drawImageData($bytes, $x, $y, $w, $h),
+            $info === false ? [0, 0] : [$info[0], $info[1]],
+            $size,
+        );
+    }
+
+    /**
+     * @param \Closure(float, float, float, float): void $draw
+     * @param array{0:int,1:int} $naturalSize
+     */
+    private function paintPageBackground(\Closure $draw, array $naturalSize, string $size): void
+    {
+        [$iw, $ih] = $naturalSize;
 
         // Sans dimensions exploitables, retombe sur l'étirement
         // (comportement précédent — aucune régression possible).
         if ($iw <= 0 || $ih <= 0) {
-            $this->drawImage($path, 0, 0, $this->pageWidth, $this->pageHeight);
+            $draw(0, 0, $this->pageWidth, $this->pageHeight);
 
             return;
         }
@@ -650,7 +812,7 @@ class PdfEngine
         if ($needsClip) {
             $this->currentPageContent .= "q\n";
             $this->currentPageContent .= sprintf(
-                "%.2f %.2f %.2f %.2f re W n\n",
+                "%.2F %.2F %.2F %.2F re W n\n",
                 0.0,
                 0.0,
                 $this->pageWidth,
@@ -658,7 +820,7 @@ class PdfEngine
             );
         }
 
-        $this->drawImage($path, $x, $y, $w, $h);
+        $draw($x, $y, $w, $h);
 
         if ($needsClip) {
             $this->currentPageContent .= "Q\n";
@@ -734,11 +896,13 @@ class PdfEngine
      */
     private function getImageNaturalSize(string $path): array
     {
-        if (! is_file($path) || ! is_readable($path)) {
+        $file = ImageSource::path($path);
+
+        if ($file === null) {
             return [0, 0];
         }
 
-        $info = @getimagesize($path);
+        $info = @getimagesize($file);
 
         if ($info === false) {
             return [0, 0];
@@ -765,10 +929,10 @@ class PdfEngine
         $fontRef = $this->ensureFont($fontName);
 
         $this->currentPageContent .= "BT\n";
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f rg\n", $r, $g, $b);
-        $this->currentPageContent .= sprintf("%s %.1f Tf\n", $fontRef, $fontSize);
-        $this->currentPageContent .= sprintf("%.2f %.2f Td\n", $this->cursorX, $this->cursorY);
-        $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($text, $fontName));
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F rg\n", $r, $g, $b);
+        $this->currentPageContent .= sprintf("%s %.1F Tf\n", $fontRef, $fontSize);
+        $this->currentPageContent .= sprintf("%.2F %.2F Td\n", $this->cursorX, $this->cursorY);
+        $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($text, $fontName, $this->paragraphIsRtl));
         $this->currentPageContent .= "ET\n";
     }
 
@@ -796,16 +960,22 @@ class PdfEngine
         float $letterSpacing = 0.0,
         float $firstLineIndent = 0.0,
     ): float {
-        if ($maxWidth <= 0) {
-            $maxWidth = $this->getColumnWidth();
-        }
-
         $bodyIndent = 0.0;
         if ($x > 0) {
             $bodyIndent = max(0.0, $x - $this->getColumnOriginX());
             $this->cursorX = $this->getColumnOriginX() + $bodyIndent;
         } else {
             $this->cursorX = $this->getColumnOriginX();
+        }
+
+        if ($maxWidth <= 0) {
+            // Up to the right margin, wherever the text starts. (An indent
+            // wider than the column leaves nothing to wrap in.)
+            $maxWidth = $this->getColumnWidth() - $bodyIndent;
+
+            if ($maxWidth <= 0) {
+                $maxWidth = $this->getColumnWidth();
+            }
         }
 
         // L'origine X de la ligne est figée AVANT la boucle : on veut
@@ -825,10 +995,10 @@ class PdfEngine
             ? max(0.0, $maxWidth - $firstLineIndent)
             : $maxWidth;
 
-        $lines       = $this->wrapText($text, $fontName, $fontSize, $maxWidth, $letterSpacing, $firstLineMaxWidth);
+        $lines       = $this->layOutLines($text, $fontName, $fontSize, $maxWidth, $letterSpacing, $firstLineMaxWidth);
         $lineHeight  = $fontSize * $lineSpacing;
         $totalHeight = 0;
-        $totalLines  = count($lines);
+        $isRtl       = $this->paragraphIsRtl ?? Bidi::paragraphDirection($text);
 
         $fontRef = $this->ensureFont($fontName);
 
@@ -839,14 +1009,13 @@ class PdfEngine
                 $this->cursorX = $startX;
             }
 
-            $isLastLine = ($i + 1 >= $totalLines);
             $isFirstLine = ($i === 0);
 
             $lineX     = $isFirstLine ? $startX + $firstLineIndent : $startX;
             $lineWidth = $isFirstLine ? $firstLineMaxWidth          : $maxWidth;
 
             $this->emitTextLine(
-                line:          $line,
+                line:          $line['text'],
                 fontRef:       $fontRef,
                 fontName:      $fontName,
                 fontSize:      $fontSize,
@@ -857,7 +1026,8 @@ class PdfEngine
                 g:             $g,
                 b:             $b,
                 align:         $align,
-                isLastLine:    $isLastLine,
+                isLastLine:    $line['last'],
+                isRtl:         $isRtl,
                 letterSpacing: $letterSpacing,
             );
 
@@ -876,8 +1046,8 @@ class PdfEngine
 
     public function drawLine(float $x1, float $y1, float $x2, float $y2, float $width = 0.5): void
     {
-        $this->currentPageContent .= sprintf("%.2f w\n", $width);
-        $this->currentPageContent .= sprintf("%.2f %.2f m %.2f %.2f l S\n", $x1, $y1, $x2, $y2);
+        $this->currentPageContent .= sprintf("%.2F w\n", $width);
+        $this->currentPageContent .= sprintf("%.2F %.2F m %.2F %.2F l S\n", $x1, $y1, $x2, $y2);
     }
 
     /**
@@ -895,7 +1065,7 @@ class PdfEngine
         float $g,
         float $b,
     ): void {
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f RG\n", $r, $g, $b);
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F RG\n", $r, $g, $b);
         $this->drawLine($x1, $y1, $x2, $y2, $width);
         $this->currentPageContent .= "0 0 0 RG\n";
     }
@@ -913,10 +1083,10 @@ class PdfEngine
         float $thickness,
         string $color,
     ): void {
-        [$r, $g, $bcol] = $this->hexToRgb($color);
+        [$r, $g, $bcol] = $this->colorToRgb($color);
         $bottomY = $this->pageHeight - $yTopLeft;
 
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f RG\n", $r, $g, $bcol);
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F RG\n", $r, $g, $bcol);
         $this->drawLine($x, $bottomY, $x + $width, $bottomY, $thickness);
         // Reset stroke colour to black so subsequent draws don't inherit it.
         $this->currentPageContent .= "0 0 0 RG\n";
@@ -965,6 +1135,60 @@ class PdfEngine
             . "Q\n";
     }
 
+    /**
+     * Companion of {@see getPageContentLength()} for what is recorded
+     * beside the content stream: link rectangles, anchors and outline
+     * entries. Take it at the same time, for {@see translateSince()}.
+     *
+     * @return array{page: int, annotations: int, anchors: int, outline: int}
+     */
+    public function getMarkState(): array
+    {
+        return [
+            'page'        => count($this->pageObjects),
+            'annotations' => count($this->currentPageAnnotations),
+            'anchors'     => $this->anchorRegistrations,
+            'outline'     => count($this->outlineEntries),
+        ];
+    }
+
+    /**
+     * Moves the link rectangles, anchors and outline entries recorded
+     * since `$mark` by `$dy` points. They hold page coordinates that the
+     * `cm` of {@see wrapPageContentSince()} does not reach: call it with
+     * the same translation. Like the content stream, a mark is only good
+     * for the page it was taken on; on another one this does nothing.
+     *
+     * @param array{page: int, annotations: int, anchors: int, outline: int} $mark
+     */
+    public function translateSince(array $mark, float $dy): void
+    {
+        if ($mark['page'] !== count($this->pageObjects)) {
+            return;
+        }
+
+        foreach ($this->currentPageAnnotations as $i => $annotation) {
+            if ($i >= $mark['annotations']) {
+                $annotation['rect'][1] += $dy;
+                $annotation['rect'][3] += $dy;
+                $this->currentPageAnnotations[$i] = $annotation;
+            }
+        }
+
+        foreach ($this->anchors as $name => $anchor) {
+            if ($anchor['order'] >= $mark['anchors']) {
+                $this->anchors[$name]['y'] += $dy;
+            }
+        }
+
+        foreach ($this->outlineEntries as $i => $entry) {
+            if ($i >= $mark['outline']) {
+                $entry['y'] += $dy;
+                $this->outlineEntries[$i] = $entry;
+            }
+        }
+    }
+
     public function drawRect(
         float $x,
         float $y,
@@ -974,19 +1198,19 @@ class PdfEngine
         ?string $strokeColor = null,
         float $strokeWidth = 0.5,
     ): void {
-        $this->currentPageContent .= sprintf("%.2f w\n", $strokeWidth);
+        $this->currentPageContent .= sprintf("%.2F w\n", $strokeWidth);
 
         if ($fillColor !== null) {
-            [$fr, $fg, $fb] = $this->hexToRgb($fillColor);
-            $this->currentPageContent .= sprintf("%.2f %.2f %.2f rg\n", $fr, $fg, $fb);
+            [$fr, $fg, $fb] = $this->colorToRgb($fillColor);
+            $this->currentPageContent .= sprintf("%.2F %.2F %.2F rg\n", $fr, $fg, $fb);
         }
 
         if ($strokeColor !== null) {
-            [$sr, $sg, $sb] = $this->hexToRgb($strokeColor);
-            $this->currentPageContent .= sprintf("%.2f %.2f %.2f RG\n", $sr, $sg, $sb);
+            [$sr, $sg, $sb] = $this->colorToRgb($strokeColor);
+            $this->currentPageContent .= sprintf("%.2F %.2F %.2F RG\n", $sr, $sg, $sb);
         }
 
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f %.2f re\n", $x, $y, $w, $h);
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F %.2F re\n", $x, $y, $w, $h);
 
         if ($fillColor !== null && $strokeColor !== null) {
             $this->currentPageContent .= "B\n";
@@ -1001,20 +1225,43 @@ class PdfEngine
      | Image Operations
      |------------------------------------------------------------- */
 
+    /**
+     * Draws an image file. Only what {@see ImageSource} allows is read —
+     * a regular local image file within the size limit; any other source
+     * is skipped, like a missing file.
+     */
     public function drawImage(string $path, float $x, float $y, float $w, float $h): void
     {
         $hash = md5($path);
 
         if (! isset($this->images[$hash])) {
-            $this->registerImage($path, $hash);
+            $data = ImageSource::read($path);
+
+            if ($data === null || ! $this->registerImage($data, $hash)) {
+                return;
+            }
         }
 
-        if (! isset($this->imageRefs[$hash])) {
-            return;
-        }
+        $this->placeImage($hash, $x, $y, $w, $h);
+    }
 
+    /**
+     * Draws an image held in memory, without going through a file. The
+     * same bytes are stored once however often they are drawn.
+     */
+    public function drawImageData(string $bytes, float $x, float $y, float $w, float $h): void
+    {
+        $hash = 'data:' . md5($bytes);
+
+        if (isset($this->images[$hash]) || $this->registerImage($bytes, $hash)) {
+            $this->placeImage($hash, $x, $y, $w, $h);
+        }
+    }
+
+    private function placeImage(string $hash, float $x, float $y, float $w, float $h): void
+    {
         $this->currentPageContent .= "q\n";
-        $this->currentPageContent .= sprintf("%.2f 0 0 %.2f %.2f %.2f cm\n", $w, $h, $x, $y);
+        $this->currentPageContent .= sprintf("%.2F 0 0 %.2F %.2F %.2F cm\n", $w, $h, $x, $y);
         $this->currentPageContent .= sprintf("%s Do\n", $this->imageRefs[$hash]);
         $this->currentPageContent .= "Q\n";
     }
@@ -1036,7 +1283,8 @@ class PdfEngine
      * Pipeline :
      *   1. La chaîne UTF-8 est convertie en WinAnsi (cp1252) — c'est
      *      l'encodage qu'on émet réellement dans le PDF, donc c'est
-     *      bien sur cette représentation qu'il faut additionner.
+     *      bien sur cette représentation qu'il faut additionner, « ? »
+     *      de substitution compris.
      *   2. Pour chaque octet, on lit la largeur dans la table Core 14.
      *   3. Si la police n'est pas dans la table (police custom future)
      *      ou si l'octet n'a pas de largeur (cas .notdef), on retombe
@@ -1054,35 +1302,30 @@ class PdfEngine
             // Mesurer les formes réellement dessinées : une lettre arabe
             // médiane n'a pas la chasse de sa forme isolée. Le
             // réordonnancement, lui, ne change pas la largeur totale.
-            $text = ArabicShaper::shape($text);
-
+            $codepoints = $embedded->codepoints($this->drawableText(ArabicShaper::shape($text)));
             $units = 0;
-            $glyphCount = 0;
 
-            foreach ($embedded->codepoints($text) as $codepoint) {
-                $units += $embedded->glyphWidth($embedded->glyphForCodepoint($codepoint));
-                $glyphCount++;
+            foreach ($codepoints as $codepoint) {
+                $units += $this->embeddedFontWidths[$fontName][$codepoint]
+                    ??= $embedded->glyphWidth($embedded->glyphForCodepoint($codepoint));
             }
 
-            return $units * $fontSize / 1000.0 + max(0, $glyphCount - 1) * $letterSpacing;
+            return $units * $fontSize / 1000.0 + max(0, count($codepoints) - 1) * $letterSpacing;
         }
 
         $fontTable = Core14Widths::FONTS[$fontName] ?? null;
 
+        $winAnsi = $this->toWinAnsi($this->drawableText($text));
+
         if ($fontTable === null) {
             $avgWidth = self::CHAR_WIDTHS[$fontName] ?? 550;
-            $glyphCount = mb_strlen($text);
+            $glyphCount = strlen($winAnsi);
             $base = $glyphCount * $avgWidth * $fontSize / 1000;
 
             return $base + max(0, $glyphCount - 1) * $letterSpacing;
         }
 
         $widths   = $fontTable['widths'];
-        $winAnsi  = mb_convert_encoding($text, 'Windows-1252', 'UTF-8');
-        // mb_convert_encoding can fall back to PHP's substitute character
-        // (often '?', code 0x3F) for any UTF-8 codepoint not representable
-        // in cp1252; we just measure that substitute, which is exactly
-        // what we'll be drawing anyway.
         $units    = 0;
         $len      = strlen($winAnsi);
 
@@ -1147,10 +1390,10 @@ class PdfEngine
         $fontRef = $this->ensureFont($fontName);
 
         $this->currentPageContent .= "BT\n";
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f rg\n", $r, $g, $b);
-        $this->currentPageContent .= sprintf("%s %.1f Tf\n", $fontRef, $fontSize);
-        $this->currentPageContent .= sprintf("%.2f %.2f Td\n", $x, $y);
-        $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($text, $fontName));
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F rg\n", $r, $g, $b);
+        $this->currentPageContent .= sprintf("%s %.1F Tf\n", $fontRef, $fontSize);
+        $this->currentPageContent .= sprintf("%.2F %.2F Td\n", $x, $y);
+        $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($text, $fontName, $this->paragraphIsRtl));
         $this->currentPageContent .= "ET\n";
     }
 
@@ -1189,14 +1432,15 @@ class PdfEngine
             ? max(0.0, $maxWidth - $firstLineIndent)
             : $maxWidth;
 
-        $lines      = $this->wrapText($text, $fontName, $fontSize, $maxWidth, $letterSpacing, $firstLineMaxWidth);
+        $lines      = $this->layOutLines($text, $fontName, $fontSize, $maxWidth, $letterSpacing, $firstLineMaxWidth);
         $totalLines = count($lines);
+        $isRtl      = $this->paragraphIsRtl ?? Bidi::paragraphDirection($text);
 
         $consumed   = 0.0;
         $drawn      = 0;
         $truncated  = false;
 
-        foreach ($lines as $i => $line) {
+        foreach ($lines as $i => ['text' => $line, 'last' => $isLastLine]) {
             $topOffset = $i * $lineHeight;
 
             if ($maxHeight !== null && $topOffset + $lineHeight > $maxHeight) {
@@ -1215,7 +1459,6 @@ class PdfEngine
 
             $baselineY = $this->pageHeight - $yTopLeft - $topOffset - $fontSize;
 
-            $isLastLine = ($i + 1 >= $totalLines) || $isLastDrawable;
             $isFirstLine = ($i === 0);
 
             $lineX     = $isFirstLine ? $x + $firstLineIndent : $x;
@@ -1233,7 +1476,8 @@ class PdfEngine
                 g:             $g,
                 b:             $b,
                 align:         $align,
-                isLastLine:    $isLastLine,
+                isLastLine:    $isLastLine || $isLastDrawable,
+                isRtl:         $isRtl,
                 letterSpacing: $letterSpacing,
             );
 
@@ -1256,11 +1500,12 @@ class PdfEngine
      *  - `left`    : la ligne commence à `$x` (comportement par défaut).
      *  - `right`   : la ligne se termine à `$x + $maxWidth`.
      *  - `center`  : la ligne est centrée dans `[x, x+maxWidth]`.
-     *  - `justify` : les espaces sont étirés via l'opérateur PDF `Tw`
-     *                pour que la ligne occupe toute la largeur. La
-     *                dernière ligne d'un paragraphe (`$isLastLine`)
-     *                garde l'alignement gauche pour ne pas étirer une
-     *                ligne courte.
+     *  - `justify` : les espaces sont étirés (opérateur `Tw`, ou `TJ`
+     *                avec une police embarquée) pour que la ligne occupe
+     *                toute la largeur. La dernière ligne d'un paragraphe,
+     *                ou avant un retour à la ligne (`$isLastLine`), garde
+     *                l'alignement gauche pour ne pas étirer une ligne
+     *                courte.
      */
     /**
      * If a justified line ends up needing more than this much extra
@@ -1293,8 +1538,16 @@ class PdfEngine
         float $b,
         string $align,
         bool $isLastLine,
+        ?bool $isRtl,
         float $letterSpacing = 0.0,
     ): void {
+        $justified = $align === 'justify' && ! $isLastLine;
+
+        if ($justified) {
+            // The right margin is where the last word ends.
+            $line = rtrim($line, ' ');
+        }
+
         $lineWidth = $this->measureTextWidth($line, $fontName, $fontSize, $letterSpacing);
         $drawX     = $x;
         $extraTw   = 0.0;
@@ -1312,8 +1565,8 @@ class PdfEngine
                 $drawX = $x + max(0.0, ($maxWidth - $lineWidth) / 2.0);
                 break;
             case 'justify':
-                if (! $isLastLine && $lineWidth < $maxWidth) {
-                    [$extraTw, $extraTc] = $this->computeJustifySpacing($line, $maxWidth, $lineWidth, $fontSize);
+                if ($justified && $lineWidth < $maxWidth && $fontSize > 0.0) {
+                    [$extraTw, $extraTc] = $this->computeJustifySpacing($line, $fontName, $maxWidth, $lineWidth, $fontSize);
                     // Couldn't reach a reasonable Tw under the threshold —
                     // fall back to left-alignment for this single line so
                     // we don't produce a visually ugly "river".
@@ -1344,17 +1597,23 @@ class PdfEngine
         }
 
         $this->currentPageContent .= "BT\n";
-        $this->currentPageContent .= sprintf("%.2f %.2f %.2f rg\n", $r, $g, $b);
-        $this->currentPageContent .= sprintf("%s %.1f Tf\n", $fontRef, $fontSize);
-        if ($extraTw > 0.0) {
-            $this->currentPageContent .= sprintf("%.3f Tw\n", $extraTw);
+        $this->currentPageContent .= sprintf("%.2F %.2F %.2F rg\n", $r, $g, $b);
+        $this->currentPageContent .= sprintf("%s %.1F Tf\n", $fontRef, $fontSize);
+        // Tw stretches the single-byte code 32 and nothing else
+        // (§9.3.3): the two-byte codes of an embedded font need the space
+        // written out between the glyphs instead.
+        $usesTw = $extraTw > 0.0 && ! isset($this->embeddedFonts[$fontName]);
+        if ($usesTw) {
+            $this->currentPageContent .= sprintf("%.3F Tw\n", $extraTw);
         }
         if (abs($totalTc) > 1e-4) {
-            $this->currentPageContent .= sprintf("%.3f Tc\n", $totalTc);
+            $this->currentPageContent .= sprintf("%.3F Tc\n", $totalTc);
         }
-        $this->currentPageContent .= sprintf("%.2f %.2f Td\n", $drawX, $baselineY);
-        $this->currentPageContent .= sprintf("%s Tj\n", $this->showTextOperand($line, $fontName));
-        if ($extraTw > 0.0) {
+        $this->currentPageContent .= sprintf("%.2F %.2F Td\n", $drawX, $baselineY);
+        $this->currentPageContent .= $extraTw > 0.0 && ! $usesTw
+            ? sprintf("%s TJ\n", $this->showStretchedTextOperand($line, $fontName, $extraTw * 1000.0 / $fontSize, $isRtl))
+            : sprintf("%s Tj\n", $this->showTextOperand($line, $fontName, $isRtl));
+        if ($usesTw) {
             // Always reset Tw so subsequent text isn't accidentally justified.
             $this->currentPageContent .= "0 Tw\n";
         }
@@ -1409,12 +1668,16 @@ class PdfEngine
      * @return array{0:?float,1:float} [Tw_pt, Tc_pt] or [null, 0] when
      *         the line should fall back to flush-left
      */
-    private function computeJustifySpacing(string $line, float $maxWidth, float $lineWidth, float $fontSize): array
+    private function computeJustifySpacing(string $line, string $fontName, float $maxWidth, float $lineWidth, float $fontSize): array
     {
-        $spaces = substr_count(rtrim($line), ' ');
-        // Approximate glyph count (without trying to be exact about
-        // multi-byte) — we only use it to spread the Tc adjustment.
-        $glyphs = max(0, mb_strlen($line) - 1);
+        // Counted on what is drawn: an invisible character takes no
+        // share, and a thin space becomes an ordinary one in WinAnsi.
+        $drawn = isset($this->embeddedFonts[$fontName])
+            ? $this->drawableText(ArabicShaper::shape($line))
+            : strtr($this->drawableText($line), self::WINANSI_STAND_INS);
+
+        $spaces = substr_count($drawn, ' ');
+        $glyphs = max(0, mb_strlen($drawn, 'UTF-8') - 1);
 
         $missing = $maxWidth - $lineWidth;
         if ($missing <= 0.0) {
@@ -1499,6 +1762,9 @@ class PdfEngine
     }
 
     /**
+     * Lines of a text laid out in `$maxWidth`. A line break in the text
+     * (LF, CR, CR LF…) starts a new line, a tab is worth four spaces.
+     *
      * @return string[]
      */
     public function wrapText(
@@ -1509,20 +1775,90 @@ class PdfEngine
         float $letterSpacing = 0.0,
         ?float $firstLineMaxWidth = null,
     ): array {
+        return array_column(
+            $this->layOutLines($text, $fontName, $fontSize, $maxWidth, $letterSpacing, $firstLineMaxWidth),
+            'text',
+        );
+    }
+
+    /**
+     * {@see wrapText()}, each line telling whether it ends there on its
+     * own (end of the text, or line break) rather than for lack of room.
+     *
+     * @return non-empty-list<array{text: string, last: bool}>
+     */
+    private function layOutLines(
+        string $text,
+        string $fontName,
+        float $fontSize,
+        float $maxWidth,
+        float $letterSpacing,
+        ?float $firstLineMaxWidth,
+    ): array {
+        $text = str_replace("\t", self::TAB, $text);
+        $hardLines = preg_split('/\R/u', $text) ?: preg_split('/\r\n|\r|\n/', $text) ?: [$text];
+
+        // The break at the end of a text ends its last line, it does not
+        // open an empty one: a run made of a lone "\n" is one line.
+        if (count($hardLines) > 1 && end($hardLines) === '') {
+            array_pop($hardLines);
+        }
+
+        $lines = [];
+
+        foreach ($hardLines as $index => $hardLine) {
+            // For the first emitted line, a possibly tighter budget applies
+            // (text-indent shrinks the first line's available width).
+            $budget = $index === 0 ? $firstLineMaxWidth ?? $maxWidth : $maxWidth;
+            $indent = '';
+
+            if ($index > 0 || $this->keepLeadingSpaces) {
+                $indent = substr($hardLine, 0, strspn($hardLine, ' '));
+                $indentWidth = $this->measureTextWidth($indent, $fontName, $fontSize, $letterSpacing);
+
+                if ($indentWidth < $budget) {
+                    $budget -= $indentWidth;
+                } else {
+                    $indent = '';
+                }
+            }
+
+            $wrapped = $this->wrapWords($hardLine, $fontName, $fontSize, $budget, $maxWidth, $letterSpacing);
+
+            if ($wrapped[0] !== '') {
+                $wrapped[0] = $indent . $wrapped[0];
+            }
+
+            foreach ($wrapped as $i => $line) {
+                $lines[] = ['text' => $line, 'last' => $i === count($wrapped) - 1];
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Fills lines with the words of a text without line breaks. Spaces at
+     * its beginning are dropped.
+     *
+     * @return non-empty-list<string>
+     */
+    private function wrapWords(
+        string $text,
+        string $fontName,
+        float $fontSize,
+        float $firstBudget,
+        float $restBudget,
+        float $letterSpacing,
+    ): array {
         $words = explode(' ', $text);
         $lines = [];
         $currentLine = '';
 
-        // For the first emitted line, a possibly tighter budget applies
-        // (text-indent shrinks the first line's available width).
-        $budgetFor = static fn (int $emitted): float => ($emitted === 0 && $firstLineMaxWidth !== null)
-            ? $firstLineMaxWidth
-            : $maxWidth;
-
         foreach ($words as $word) {
             $testLine  = $currentLine === '' ? $word : $currentLine . ' ' . $word;
             $testWidth = $this->measureTextWidth($testLine, $fontName, $fontSize, $letterSpacing);
-            $budget    = $budgetFor(count($lines));
+            $budget    = $lines === [] ? $firstBudget : $restBudget;
 
             if ($testWidth <= $budget) {
                 $currentLine = $testLine;
@@ -1533,7 +1869,7 @@ class PdfEngine
             if ($currentLine !== '') {
                 $lines[] = $currentLine;
                 $currentLine = '';
-                $budget = $budgetFor(count($lines));
+                $budget = $restBudget;
             }
 
             if ($this->measureTextWidth($word, $fontName, $fontSize, $letterSpacing) <= $budget) {
@@ -1552,7 +1888,7 @@ class PdfEngine
                 $fontSize,
                 $letterSpacing,
                 $budget,
-                $maxWidth,
+                $restBudget,
             );
 
             $currentLine = (string) array_pop($pieces);
@@ -1619,9 +1955,45 @@ class PdfEngine
     public function output(): string
     {
         $this->flushPage();
-        $this->flushEmbeddedFonts();
-        $this->bootstrapSecurity();
 
+        // The handler must exist before any string is written: the font
+        // dictionaries hold strings too (CIDSystemInfo).
+        $this->bootstrapSecurity();
+        $this->flushEmbeddedFonts();
+
+        // The page tree, annotations, outline, Info and /Encrypt objects
+        // built from here on belong to this one file. Kept, they would
+        // pile up in the next one — in clear, should a protection be set
+        // in between.
+        $objects = $this->objects;
+        $streams = $this->streams;
+        $objectCounter = $this->objectCounter;
+        $isBlank = $this->pageObjects === [];
+
+        try {
+            if ($isBlank) {
+                // Readers refuse a file without pages: a document in which
+                // nothing was drawn is one blank page. It belongs to this
+                // file only, the first page is still to be written.
+                $this->sealPage("\n");
+            }
+
+            return $this->assembleDocument();
+        } finally {
+            if ($isBlank) {
+                $this->pageObjects = [];
+                $this->pageAnnotations = [];
+                $this->pageGeometries = [];
+            }
+
+            $this->objects = $objects;
+            $this->streams = $streams;
+            $this->objectCounter = $objectCounter;
+        }
+    }
+
+    private function assembleDocument(): string
+    {
         $pageCount = count($this->pageObjects);
 
         // Page object numbers are allocated up-front so internal link
@@ -1645,7 +2017,7 @@ class PdfEngine
             $annots = $this->buildPageAnnotations($i, $pageObjNumbers);
 
             $this->objects[$pageObj] = new PdfObject($pageObj, sprintf(
-                "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources %s%s >>",
+                "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2F %.2F] /Contents %d 0 R /Resources %s%s >>",
                 $this->pagesObj,
                 $geometry['width'],
                 $geometry['height'],
@@ -1696,7 +2068,7 @@ class PdfEngine
         foreach ($records as $record) {
             $objNum = $this->allocateObject();
             [$x1, $y1, $x2, $y2] = $record['rect'];
-            $rect = sprintf('[%.2f %.2f %.2f %.2f]', $x1, $y1, $x2, $y2);
+            $rect = sprintf('[%.2F %.2F %.2F %.2F]', $x1, $y1, $x2, $y2);
 
             if (isset($record['uri'])) {
                 $target = sprintf(
@@ -1709,7 +2081,7 @@ class PdfEngine
                     continue;
                 }
                 $target = sprintf(
-                    '/Dest [%d 0 R /XYZ null %.2f null]',
+                    '/Dest [%d 0 R /XYZ null %.2F null]',
                     $pageObjNumbers[$anchor['page']],
                     $anchor['y']
                 );
@@ -1755,7 +2127,7 @@ class PdfEngine
             $pageObj = $pageObjNumbers[$item['page']] ?? $pageObjNumbers[0];
 
             $dict = sprintf(
-                '<< /Title %s /Parent %d 0 R /Dest [%d 0 R /XYZ null %.2f null]',
+                '<< /Title %s /Parent %d 0 R /Dest [%d 0 R /XYZ null %.2F null]',
                 $this->formatTextString($item['title'], $item['obj']),
                 $item['parent'] !== null ? $items[$item['parent']]['obj'] : $rootObj,
                 $pageObj,
@@ -1914,15 +2286,25 @@ class PdfEngine
      * Escapes a byte string for a PDF literal string WITHOUT charset
      * conversion — used for URIs, which must keep their original bytes
      * (they are typically ASCII / percent-encoded already).
+     *
+     * A bare carriage return is escaped as well: inside a literal string
+     * a reader turns CR and CR LF into a single LF (§7.3.4.2).
      */
     private function escapePdfLiteral(string $text): string
     {
-        return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $text);
+        return str_replace(['\\', '(', ')', "\r"], ['\\\\', '\\(', '\\)', '\\r'], $text);
     }
 
     private function bootstrapSecurity(): void
     {
-        if ($this->protection === null || $this->security !== null) {
+        if ($this->protection === null) {
+            $this->security = null;
+            $this->fileId = null;
+
+            return;
+        }
+
+        if ($this->security !== null) {
             return;
         }
 
@@ -1943,30 +2325,58 @@ class PdfEngine
         return $encryptObj;
     }
 
-    private function encryptBytesIfNeeded(string $bytes, int $objectNumber): string
-    {
-        return $this->security?->encryptString($bytes, $objectNumber) ?? $bytes;
-    }
-
+    /**
+     * A PDF *text string* (Info entries, bookmark titles): see
+     * {@see PdfDocEncoding::textString()}. Not the WinAnsi bytes of a
+     * content stream, which only a font gives a meaning to.
+     */
     private function formatTextString(string $text, int $objectNumber): string
     {
-        return $this->formatLiteralString($this->escapePdfString($text), $objectNumber, true);
-    }
+        $bytes = PdfDocEncoding::textString($text);
 
-    private function formatLiteralString(string $text, int $objectNumber, bool $alreadyEscaped = false): string
-    {
-        if ($this->security === null) {
-            return '(' . ($alreadyEscaped ? $text : $this->escapePdfLiteral($text)) . ')';
+        if ($this->security !== null || ! str_starts_with($bytes, "\xFE\xFF")) {
+            return $this->formatLiteralString($bytes, $objectNumber);
         }
 
-        $bytes = $alreadyEscaped ? $text : $this->escapePdfLiteral($text);
+        // UTF-16 code units routinely contain the bytes of ( ) and \
+        // (U+5929 is 59 29). Octal escapes leave no delimiter byte in
+        // the string, so even a parser that stops at the first ")" reads
+        // it whole.
+        return '(' . strtr($bytes, [
+            '\\' => '\\134',
+            '('  => '\\050',
+            ')'  => '\\051',
+            "\r" => '\\015',
+            "\n" => '\\012',
+        ]) . ')';
+    }
+
+    /**
+     * Writes the string VALUE given: escaping belongs to the literal
+     * notation only. An encrypted string is written in hexadecimal, and
+     * escaping it first would make the backslashes part of the value.
+     */
+    private function formatLiteralString(string $bytes, int $objectNumber): string
+    {
+        if ($this->security === null) {
+            return '(' . $this->escapePdfLiteral($bytes) . ')';
+        }
 
         return '<' . bin2hex($this->security->encryptString($bytes, $objectNumber)) . '>';
     }
 
+    /**
+     * @throws RendererException when the file cannot be written
+     */
     public function save(string $filename): void
     {
-        file_put_contents($filename, $this->output());
+        $pdf = $this->output();
+
+        // Silenced because the exception says it: a PHP warning would only
+        // say it twice.
+        if (@file_put_contents($filename, $pdf) === false) {
+            throw new RendererException("Impossible d'écrire le fichier : {$filename}");
+        }
     }
 
     /* -------------------------------------------------------------
@@ -1976,6 +2386,42 @@ class PdfEngine
     private function allocateObject(): int
     {
         return ++$this->objectCounter;
+    }
+
+    /**
+     * Registers a stream object. `$data` is the payload as it must reach
+     * the reader once decrypted: already compressed when the dictionary
+     * says so (compress first, encrypt last).
+     */
+    private function addStream(int $objectNumber, string $head, string $tail, string $data, string $eol): void
+    {
+        $this->streams[$objectNumber] = ['head' => $head, 'tail' => $tail, 'data' => $data, 'eol' => $eol];
+    }
+
+    /**
+     * @param array{head: string, tail: string, data: string, eol: string} $stream
+     */
+    private function renderStream(int $objectNumber, array $stream): string
+    {
+        $data = $stream['data'];
+        $eol  = $stream['eol'];
+
+        if ($this->security !== null) {
+            $data = $this->security->encryptString($data, $objectNumber);
+            // Ciphertext ends on any byte: never rely on the payload's
+            // own last line feed to separate it from the keyword.
+            $eol = "\n";
+        }
+
+        return sprintf(
+            "%d 0 obj\n%s%d%s\nstream\n%s%sendstream\nendobj",
+            $objectNumber,
+            $stream['head'],
+            strlen($data),
+            $stream['tail'],
+            $data,
+            $eol,
+        );
     }
 
     private function flushPage(): void
@@ -1988,23 +2434,23 @@ class PdfEngine
             ($this->beforeFlushPage)();
         }
 
+        $this->sealPage($this->currentPageContent);
+        $this->currentPageContent = '';
+    }
+
+    private function sealPage(string $content): void
+    {
         $streamObj = $this->allocateObject();
 
         if ($this->compressStreams) {
-            $data = gzcompress($this->currentPageContent, 6);
+            $data = gzcompress($content, 6);
             if ($data === false) {
-                throw new \RuntimeException('Failed to compress PDF page stream.');
+                throw new RendererException('Failed to compress PDF page stream.');
             }
-            $data = $this->encryptBytesIfNeeded($data, $streamObj);
-            $length = strlen($data);
-            $body = "<< /Length {$length} /Filter /FlateDecode >>\nstream\n{$data}\nendstream";
+            $this->addStream($streamObj, '<< /Length ', ' /Filter /FlateDecode >>', $data, "\n");
         } else {
-            $data = $this->encryptBytesIfNeeded($this->currentPageContent, $streamObj);
-            $length = strlen($data);
-            $body = "<< /Length {$length} >>\nstream\n{$data}endstream";
+            $this->addStream($streamObj, '<< /Length ', ' >>', $content, '');
         }
-
-        $this->objects[$streamObj] = new PdfObject($streamObj, $body);
 
         $this->pageObjects[] = $streamObj;
         $this->pageAnnotations[] = $this->currentPageAnnotations;
@@ -2017,8 +2463,6 @@ class PdfEngine
             'marginBottom' => $this->marginBottom,
             'marginLeft'   => $this->marginLeft,
         ];
-
-        $this->currentPageContent = '';
     }
 
     private function buildResourceDict(int $pageIndex): string
@@ -2031,10 +2475,11 @@ class PdfEngine
 
         $fontDict = '<< ' . implode(' ', $fontEntries) . ' >>';
 
+        // Keyed by name: one picture may be known under several paths.
         $imageEntries = [];
         foreach ($this->imageRefs as $hash => $ref) {
             $objNum = $this->images[$hash];
-            $imageEntries[] = "{$ref} {$objNum} 0 R";
+            $imageEntries[$ref] = "{$ref} {$objNum} 0 R";
         }
 
         $dict = "/Font {$fontDict}";
@@ -2063,11 +2508,12 @@ class PdfEngine
      * de fournir le fichier, et de s'assurer que sa licence en autorise
      * l'incorporation dans un document.
      *
-     * @throws \RuntimeException si le fichier n'est pas un TrueType exploitable
+     * @throws RendererException si le fichier n'est pas un TrueType exploitable
      */
     public function registerTrueTypeFont(string $alias, string $filename, int $fontIndex = 0): void
     {
         $this->embeddedFonts[$alias] = TrueTypeFont::fromFile($filename, $fontIndex);
+        unset($this->embeddedFontWidths[$alias]);
     }
 
     public function hasEmbeddedFont(string $alias): bool
@@ -2100,7 +2546,7 @@ class PdfEngine
             $objNum,
             sprintf(
                 "<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>",
-                $fontName
+                $this->escapePdfName($fontName)
             )
         );
 
@@ -2114,30 +2560,25 @@ class PdfEngine
      */
     private function flushEmbeddedFonts(): void
     {
+        // Rewritten on every output(): the subset, the CMap and the
+        // encrypted strings all depend on what was drawn and on the
+        // protection in force by then.
         foreach ($this->pendingEmbeddedFonts as $alias => $objNum) {
             $this->writeEmbeddedFontObjects($objNum, $this->embeddedFonts[$alias], $alias);
         }
-
-        $this->pendingEmbeddedFonts = [];
     }
 
     private function writeEmbeddedFontObjects(int $type0Obj, TrueTypeFont $font, string $alias): void
     {
-        $cidObj        = $this->allocateObject();
-        $descriptorObj = $this->allocateObject();
-        $fileObj       = $this->allocateObject();
-        $toUnicodeObj  = $this->allocateObject();
+        [$cidObj, $descriptorObj, $fileObj, $toUnicodeObj] = $this->embeddedFontObjects[$alias] ??= [
+            $this->allocateObject(),
+            $this->allocateObject(),
+            $this->allocateObject(),
+            $this->allocateObject(),
+        ];
 
-        $name = $font->getPostScriptName();
+        $name = $this->escapePdfName($font->getPostScriptName());
         [$x0, $y0, $x1, $y1] = $font->getBoundingBox();
-
-        $this->objects[$type0Obj] = new PdfObject($type0Obj, sprintf(
-            '<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H '
-            . '/DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>',
-            $name,
-            $cidObj,
-            $toUnicodeObj,
-        ));
 
         // Réduire la police aux seuls glyphes employés : embarquer le
         // fichier entier coûte 423 Ko en latin et plus de 4 Mo en CJK,
@@ -2149,21 +2590,36 @@ class PdfEngine
         if (! $isCff && $subsetter->isSupported()) {
             $glyphMap = $subsetter->closeOverComponents($glyphMap);
             $raw = $subsetter->build($glyphMap);
+
+            // Two subsets of a font hold different glyphs under the same
+            // codes: the tag tells a reader, or a tool that merges files,
+            // not to take one for the other (§9.6.4).
+            $name = strtr(substr(md5($raw), 0, 6), '0123456789abcdef', 'ABCDEFGHIJKLMNOP') . '+' . $name;
         } else {
             // Contours CFF : les découper demanderait de réécrire le CFF
             // lui-même. On embarque le fichier tel quel, identifiants de
             // glyphes d'origine compris.
-            $raw = $font->getData();
+            $raw = $font->getStandaloneData();
         }
+
+        $this->objects[$type0Obj] = new PdfObject($type0Obj, sprintf(
+            '<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H '
+            . '/DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>',
+            $name,
+            $cidObj,
+            $toUnicodeObj,
+        ));
 
         // Un CFF s'embarque en CIDFontType0 : le PDF prend alors les CID
         // pour des indices de glyphes, ce que fait déjà Identity-H.
         $this->objects[$cidObj] = new PdfObject($cidObj, sprintf(
             '<< /Type /Font /Subtype /%s /BaseFont /%s '
-            . '/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '
+            . '/CIDSystemInfo << /Registry %s /Ordering %s /Supplement 0 >> '
             . '/FontDescriptor %d 0 R /DW 1000 /W %s%s >>',
             $isCff ? 'CIDFontType0' : 'CIDFontType2',
             $name,
+            $this->formatLiteralString('Adobe', $cidObj),
+            $this->formatLiteralString('Identity', $cidObj),
             $descriptorObj,
             $this->buildCidWidthArray($font, $glyphMap),
             $isCff ? '' : ' /CIDToGIDMap /Identity',
@@ -2186,26 +2642,20 @@ class PdfEngine
             $fileObj,
         ));
 
-        $this->objects[$fileObj] = new PdfObject($fileObj, $isCff
-            ? sprintf(
-                "<< /Length %d /Subtype /OpenType >>\nstream\n%s\nendstream",
-                strlen($raw),
-                $raw,
-            )
-            : sprintf(
-                "<< /Length %d /Length1 %d >>\nstream\n%s\nendstream",
-                strlen($raw),
-                strlen($raw),
-                $raw,
-            ));
+        $tail = $isCff ? ' /Subtype /OpenType' : sprintf(' /Length1 %d', strlen($raw));
 
-        $cmap = $this->buildToUnicodeCMap($font, $alias);
+        if ($this->compressStreams) {
+            $deflated = gzcompress($raw, 6);
 
-        $this->objects[$toUnicodeObj] = new PdfObject($toUnicodeObj, sprintf(
-            "<< /Length %d >>\nstream\n%s\nendstream",
-            strlen($cmap),
-            $cmap,
-        ));
+            if ($deflated !== false) {
+                $raw = $deflated;
+                $tail .= ' /Filter /FlateDecode';
+            }
+        }
+
+        $this->addStream($fileObj, '<< /Length ', $tail . ' >>', $raw, "\n");
+
+        $this->addStream($toUnicodeObj, '<< /Length ', ' >>', $this->buildToUnicodeCMap($font, $alias), "\n");
     }
 
     /**
@@ -2267,17 +2717,32 @@ class PdfEngine
      */
     private function buildToUnicodeCMap(TrueTypeFont $font, string $alias): string
     {
-        $pairs = [];
+        // Fonts draw several characters with one glyph (space and no-break
+        // space, hyphen and soft hyphen). A code has a single meaning, the
+        // ordinary character: the one with the lowest code point.
+        $meanings = [];
 
         foreach ($this->embeddedFontCodepoints[$alias] ?? [] as $codepoint => $gid) {
-            if ($codepoint > 0xFFFF) {
-                // Hors BMP : paire de substitution UTF-16BE
-                $adjusted = $codepoint - 0x10000;
-                $high = 0xD800 + ($adjusted >> 10);
-                $low  = 0xDC00 + ($adjusted & 0x3FF);
-                $value = sprintf('%04X%04X', $high, $low);
-            } else {
-                $value = sprintf('%04X', $codepoint);
+            $meanings[$gid] = min($codepoint, $meanings[$gid] ?? $codepoint);
+        }
+
+        ksort($meanings);
+        $pairs = [];
+
+        foreach ($meanings as $gid => $codepoint) {
+            $value = '';
+
+            // The shaped forms of the Arabic letters stand for the letters
+            // that were typed. The page is written in visual order, which
+            // readers reverse: a lam-alef has to be reversed as well.
+            foreach (array_reverse(ArabicShaper::baseCodepoints($codepoint)) as $letter) {
+                if ($letter > 0xFFFF) {
+                    // Hors BMP : paire de substitution UTF-16BE
+                    $adjusted = $letter - 0x10000;
+                    $value .= sprintf('%04X%04X', 0xD800 + ($adjusted >> 10), 0xDC00 + ($adjusted & 0x3FF));
+                } else {
+                    $value .= sprintf('%04X', $letter);
+                }
             }
 
             $pairs[] = sprintf('<%04X> <%s>', $gid, $value);
@@ -2301,95 +2766,73 @@ class PdfEngine
 
 
     /**
-     * Enregistre l'image comme XObject DCT. N'écrit jamais de référence
-     * partielle : GIF/WebP/PNG/… passent d'abord par GD (imagecreatefromstring
-     * puis re-encodage JPEG), en secours DCT direct pour le JPEG, puis PNG via fichier.
+     * Enregistre l'image comme XObject DCT, avec son masque de
+     * transparence s'il y en a un. N'écrit jamais de référence partielle :
+     * faux si l'image n'est pas exploitable.
      */
-    private function registerImage(string $path, string $hash): void
+    private function registerImage(string $data, string $hash): bool
     {
-        if (! is_readable($path)) {
-            return;
-        }
+        // One XObject per picture, whatever the number of paths (or of
+        // copies in memory) it is reached through.
+        $contentHash = 'data:' . md5($data);
 
-        $data = @file_get_contents($path);
-        if ($data === false || $data === '') {
-            return;
-        }
+        if (! isset($this->images[$contentHash])) {
+            $image = PdfImage::fromBytes($data);
 
-        $info = @getimagesizefromstring($data);
-        if ($info === false) {
-            $info = @getimagesize($path);
-        }
-        if ($info === false) {
-            return;
-        }
-
-        $rawW   = (int) $info[0];
-        $rawH   = (int) $info[1];
-        $iType  = (int) $info[2];
-
-        $outW  = $rawW;
-        $outH  = $rawH;
-        $jpeg  = null;
-
-        if (function_exists('imagecreatefromstring')) {
-            $im = @imagecreatefromstring($data);
-            if ($im !== false) {
-                $outW = max(1, imagesx($im));
-                $outH = max(1, imagesy($im));
-                ob_start();
-                imagejpeg($im, null, 90);
-                $captured = (string) ob_get_clean();
-                unset($im);
-                if ($captured !== '') {
-                    $jpeg = $captured;
-                }
+            if ($image === null) {
+                return false;
             }
+
+            $this->images[$contentHash] = $this->addImageObjects($image);
+            $this->imageRefs[$contentHash] = '/Im' . (++$this->imageCounter);
         }
 
-        if ($jpeg === null && $iType === IMAGETYPE_JPEG) {
-            $jpeg = $data;
-            $outW = max(1, $rawW);
-            $outH = max(1, $rawH);
-        }
+        $this->images[$hash] = $this->images[$contentHash];
+        $this->imageRefs[$hash] = $this->imageRefs[$contentHash];
 
-        if ($jpeg === null && $iType === IMAGETYPE_PNG && function_exists('imagecreatefrompng')) {
-            $im = @imagecreatefrompng($path);
-            if ($im !== false) {
-                $outW = max(1, imagesx($im));
-                $outH = max(1, imagesy($im));
-                ob_start();
-                imagejpeg($im, null, 90);
-                $jpeg = (string) ob_get_clean();
-                unset($im);
-                if ($jpeg === '') {
-                    $jpeg = null;
-                }
-            }
-        }
+        return true;
+    }
 
-        if ($jpeg === null || $outW < 1 || $outH < 1) {
-            return;
-        }
-
+    /**
+     * @return int object number of the image XObject
+     */
+    private function addImageObjects(PdfImage $image): int
+    {
         $objNum = $this->allocateObject();
-        $ref    = '/Im' . (++$this->imageCounter);
+        $extra = $image->inverted ? ' /Decode [1 0 1 0 1 0 1 0]' : '';
 
-        $this->images[$hash]  = $objNum;
-        $this->imageRefs[$hash] = $ref;
-        $jpeg = $this->encryptBytesIfNeeded($jpeg, $objNum);
-        $len = strlen($jpeg);
+        if ($image->alpha !== null) {
+            $maskObj = $this->allocateObject();
+            $extra .= " /SMask {$maskObj} 0 R";
 
-        $this->objects[$objNum] = new PdfObject(
+            $this->addStream(
+                $maskObj,
+                sprintf(
+                    '<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ',
+                    $image->width,
+                    $image->height,
+                ),
+                ' >>',
+                $image->alpha,
+                "\n",
+            );
+        }
+
+        $this->addStream(
             $objNum,
             sprintf(
-                "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%sendstream",
-                $outW,
-                $outH,
-                $len,
-                $jpeg
-            )
+                '<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8%s /Filter /DCTDecode /Length ',
+                $image->width,
+                $image->height,
+                $image->colorSpace,
+                $extra,
+            ),
+            ' >>',
+            $image->jpeg,
+            '',
         );
+
+        return $objNum;
     }
 
     /* -------------------------------------------------------------
@@ -2401,11 +2844,14 @@ class PdfEngine
         $pdf = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
         $offsets = [];
 
-        ksort($this->objects);
+        $numbers = array_keys($this->objects + $this->streams);
+        sort($numbers);
 
-        foreach ($this->objects as $obj) {
-            $offsets[$obj->getNumber()] = strlen($pdf);
-            $pdf .= $obj->render() . "\n";
+        foreach ($numbers as $number) {
+            $offsets[$number] = strlen($pdf);
+            $pdf .= isset($this->streams[$number])
+                ? $this->renderStream($number, $this->streams[$number]) . "\n"
+                : $this->objects[$number]->render() . "\n";
         }
 
         $xrefOffset = strlen($pdf);
@@ -2443,41 +2889,76 @@ class PdfEngine
      |------------------------------------------------------------- */
 
     /**
-     * Encode a PHP UTF-8 string for inclusion in a PDF text string
-     * literal. PDF Type 1 fonts using /WinAnsiEncoding can only
-     * represent characters present in cp1252; anything outside
-     * (Greek, CJK, mathematical operators not in WinAnsi, …) is
-     * replaced by '?' rather than silently dropped, so the missing
-     * characters are visible in the output instead of producing
-     * mysterious word-spacing or wrong widths downstream.
-     *
-     * Backslash, '(' and ')' are escaped per PDF 1.7 §7.3.4.2.
-     */
-    /**
      * Opérande de l'opérateur Tj. Une police standard reçoit une chaîne
      * littérale WinAnsi ; une police embarquée reçoit une chaîne
      * hexadécimale d'identifiants de glyphes, seule façon d'adresser un
      * caractère hors latin-1.
      */
-    private function showTextOperand(string $text, string $fontName): string
+    private function showTextOperand(string $text, string $fontName, ?bool $isRtl = null): string
     {
-        $text = $this->prepareForDisplay($text);
+        $text = $this->prepareForDisplay($text, $isRtl);
 
         $font = $this->embeddedFonts[$fontName] ?? null;
 
         if ($font === null) {
-            return '(' . $this->escapePdfString($text) . ')';
+            return '(' . $this->escapePdfLiteral($this->toWinAnsi($text)) . ')';
         }
 
         $hex = '';
 
         foreach ($font->codepoints($text) as $codepoint) {
-            $newGid = $this->mapGlyph($fontName, $font->glyphForCodepoint($codepoint));
-            $this->embeddedFontCodepoints[$fontName][$codepoint] = $newGid;
-            $hex .= sprintf('%04X', $newGid);
+            $hex .= $this->glyphCode($font, $fontName, $codepoint);
         }
 
         return '<' . $hex . '>';
+    }
+
+    /**
+     * Operand of the TJ operator: the text in an embedded font with every
+     * space widened by `$extraSpace` (thousandths of the font size).
+     */
+    private function showStretchedTextOperand(string $text, string $fontName, float $extraSpace, ?bool $isRtl): string
+    {
+        $font = $this->embeddedFonts[$fontName];
+        $array = '';
+        $hex = '';
+
+        foreach ($font->codepoints($this->prepareForDisplay($text, $isRtl)) as $codepoint) {
+            $hex .= $this->glyphCode($font, $fontName, $codepoint);
+
+            if ($codepoint === 0x20) {
+                // TJ subtracts the number from the position: negative
+                // moves forward.
+                $array .= sprintf('<%s> %.3F ', $hex, -$extraSpace);
+                $hex = '';
+            }
+        }
+
+        return '[' . ($hex === '' ? rtrim($array) : $array . '<' . $hex . '>') . ']';
+    }
+
+    /**
+     * Two-byte code of a character, noted down for the ToUnicode CMap.
+     */
+    private function glyphCode(TrueTypeFont $font, string $fontName, int $codepoint): string
+    {
+        $newGid = $this->mapGlyph($fontName, $font->glyphForCodepoint($codepoint));
+        $this->embeddedFontCodepoints[$fontName][$codepoint] = $newGid;
+
+        return sprintf('%04X', $newGid);
+    }
+
+    /**
+     * A name object ends at the first space or delimiter; these characters
+     * are written #xx in it (§7.3.5).
+     */
+    private function escapePdfName(string $name): string
+    {
+        return preg_replace_callback(
+            '~[^!-\~]|[#%()<>[\]{}/]~',
+            static fn (array $match): string => sprintf('#%02X', ord($match[0])),
+            $name,
+        ) ?? $name;
     }
 
     /**
@@ -2513,20 +2994,51 @@ class PdfEngine
      * Sans caractère droite-à-gauche, les deux passes rendent la chaîne
      * telle quelle.
      */
-    private function prepareForDisplay(string $text): string
+    private function prepareForDisplay(string $text, ?bool $isRtl): string
     {
-        return Bidi::reorder(ArabicShaper::shape($text));
+        // Invisible characters go last: a joiner or a directional mark
+        // does its work in the two passes before.
+        return $this->drawableText(Bidi::reorder(ArabicShaper::shape($text), $isRtl));
     }
 
-    private function escapePdfString(string $text): string
+    /**
+     * The text without the characters no font should draw. Measuring and
+     * drawing both go through here, or alignment and wrapping would be
+     * computed for another text than the one on the page.
+     */
+    private function drawableText(string $text): string
     {
-        $text = str_replace('\\', '\\\\', $text);
-        $text = str_replace('(', '\\(', $text);
-        $text = str_replace(')', '\\)', $text);
+        if (preg_match('/[^\x20-\x7E]/', $text) !== 1) {
+            return $text;
+        }
 
-        // mb_convert_encoding() drops un-representable UTF-8 sequences
-        // by default. Substitute them with '?' explicitly so the user
-        // can see something is missing instead of getting silent gaps.
+        // A text drawn on a single line has nowhere to break.
+        $text = strtr($text, [
+            "\r\n" => ' ', "\n" => ' ', "\r" => ' ', "\x0B" => ' ', "\x0C" => ' ',
+            "\u{85}" => ' ', "\u{2028}" => ' ', "\u{2029}" => ' ', "\t" => self::TAB,
+        ]);
+
+        return preg_replace(self::INVISIBLE_CHARACTERS, '', $text) ?? $text;
+    }
+
+    /**
+     * Encode a PHP UTF-8 string for the PDF Type 1 fonts, which use
+     * /WinAnsiEncoding and can only represent the characters present in
+     * cp1252. Anything outside (Greek, CJK, mathematical operators not in
+     * WinAnsi, …) is replaced by '?' rather than silently dropped, so the
+     * missing characters are visible in the output instead of producing
+     * mysterious word-spacing or wrong widths downstream.
+     */
+    private function toWinAnsi(string $text): string
+    {
+        if (preg_match('/[\x80-\xFF]/', $text) !== 1) {
+            return $text;
+        }
+
+        $text = strtr($text, self::WINANSI_STAND_INS);
+
+        // mb_convert_encoding() uses whatever substitute the application
+        // configured, "none" included.
         $prevSubstitute = mb_substitute_character();
         mb_substitute_character(0x3F); // '?'
         try {
@@ -2539,16 +3051,13 @@ class PdfEngine
     }
 
     /**
+     * Any colour notation the document model lets through; black when the
+     * string is not a colour.
+     *
      * @return array{float, float, float}
      */
-    private function hexToRgb(string $hex): array
+    private function colorToRgb(string $color): array
     {
-        $hex = ltrim($hex, '#');
-
-        return [
-            hexdec(substr($hex, 0, 2)) / 255,
-            hexdec(substr($hex, 2, 2)) / 255,
-            hexdec(substr($hex, 4, 2)) / 255,
-        ];
+        return Color::toRgb($color) ?? [0.0, 0.0, 0.0];
     }
 }

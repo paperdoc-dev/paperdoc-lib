@@ -7,7 +7,8 @@ namespace Paperdoc\Document;
 use Paperdoc\Contracts\DocumentInterface;
 use Paperdoc\Document\Style\{PdfProtection, RunningElement, TextStyle, Watermark};
 use Paperdoc\Enum\Format;
-use Paperdoc\Factory\DocumentHydrator;
+use Paperdoc\Exceptions\InvalidDocumentException;
+use Paperdoc\Factory\{DocumentHydrator, Payload};
 use Paperdoc\Support\ThumbnailGenerator;
 
 final class Document implements DocumentInterface, \JsonSerializable
@@ -17,6 +18,15 @@ final class Document implements DocumentInterface, \JsonSerializable
 
     /** @var array<string, mixed> */
     private array $metadata = [];
+
+    /**
+     * True when `source_file` was read from a payload: the path is then the
+     * choice of whoever wrote it, and is kept without ever being opened.
+     */
+    private bool $foreignSourceFile = false;
+
+    /** Format `source_file` was opened as, null for the one of its extension. */
+    private ?string $sourceFormat = null;
 
     private ?Metadata $properties = null;
 
@@ -50,51 +60,59 @@ final class Document implements DocumentInterface, \JsonSerializable
     }
 
     /**
-     * @param array<string, mixed> $data
+     * @param array<string, mixed> $data what jsonSerialize() gives, once decoded
+     *
+     * @throws InvalidDocumentException when a value cannot be used
      */
     public static function fromArray(array $data): static
     {
-        $rawFormat = $data['format'] ?? Format::PDF->value;
-        $format = $rawFormat instanceof Format
-            ? $rawFormat
-            : (is_string($rawFormat) ? $rawFormat : Format::PDF->value);
-        $title = $data['title'] ?? '';
+        $format = $data['format'] ?? Format::PDF;
         $document = new static(
-            $format,
-            is_string($title) ? $title : '',
+            $format instanceof Format ? $format : Payload::string($data, 'format'),
+            Payload::string($data, 'title', ''),
         );
 
-        foreach (DocumentHydrator::asMap($data['metadata'] ?? null) as $key => $value) {
+        foreach (Payload::bag($data, 'metadata') as $key => $value) {
             $document->setMetadata($key, $value);
         }
 
-        if (is_array($data['properties'] ?? null)) {
-            $document->setProperties(Metadata::fromArray(DocumentHydrator::asMap($data['properties'])));
-        }
+        $document->foreignSourceFile = isset($document->metadata['source_file']);
 
-        if (is_array($data['defaultTextStyle'] ?? null)) {
-            $document->setDefaultTextStyle(DocumentHydrator::textStyleFromArrayOrNull($data['defaultTextStyle']) ?? new TextStyle());
-        }
+        $properties = Payload::map('properties', $data['properties'] ?? null);
+        $protection = Payload::map('protection', $data['protection'] ?? null);
 
-        $document->setHeader(DocumentHydrator::runningElementFromArrayOrNull($data['header'] ?? null));
-        $document->setFooter(DocumentHydrator::runningElementFromArrayOrNull($data['footer'] ?? null));
-        $document->setProtection(is_array($data['protection'] ?? null) ? PdfProtection::fromArray(DocumentHydrator::asMap($data['protection'])) : null);
+        $document->setProperties($properties !== null ? Metadata::fromArray($properties) : null);
+        $document->setProtection($protection !== null ? PdfProtection::fromArray($protection) : null);
+        $document->setDefaultTextStyle(
+            DocumentHydrator::textStyleFromArrayOrNull(Payload::map('defaultTextStyle', $data['defaultTextStyle'] ?? null))
+                ?? new TextStyle()
+        );
+        $document->setHeader(DocumentHydrator::runningElementFromArrayOrNull(Payload::map('header', $data['header'] ?? null)));
+        $document->setFooter(DocumentHydrator::runningElementFromArrayOrNull(Payload::map('footer', $data['footer'] ?? null)));
+        $document->setWatermark(DocumentHydrator::watermarkFromArrayOrNull($data['watermark'] ?? null));
 
-        foreach (DocumentHydrator::asList($data['sections'] ?? null) as $sectionData) {
-            if (is_array($sectionData)) {
-                $document->addSection(Section::fromArray(DocumentHydrator::asMap($sectionData)));
-            }
+        foreach (Payload::maps('sections', $data['sections'] ?? null) as $sectionData) {
+            $document->addSection(Section::fromArray($sectionData));
         }
 
         return $document;
     }
 
+    /**
+     * @throws InvalidDocumentException when the JSON is malformed or does
+     *                                  not describe a document
+     */
     public static function fromJson(string $json): static
     {
-        /** @var array<string, mixed> $data */
-        $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        try {
+            $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new InvalidDocumentException('Invalid document JSON: ' . $e->getMessage(), 0, $e);
+        }
 
-        return static::fromArray($data);
+        return static::fromArray(
+            Payload::map('document', $data) ?? throw Payload::unexpected('document', 'an object', null)
+        );
     }
 
     /* -------------------------------------------------------------
@@ -151,6 +169,24 @@ final class Document implements DocumentInterface, \JsonSerializable
     public function setMetadata(string $key, mixed $value): static
     {
         $this->metadata[$key] = $value;
+
+        if ($key === 'source_file') {
+            $this->foreignSourceFile = false;
+            $this->sourceFormat = null;
+        }
+
+        return $this;
+    }
+
+    /**
+     * The format `source_file` was opened as, when its name does not tell:
+     * the thumbnail of the document is made from that file.
+     *
+     * @internal
+     */
+    public function setSourceFormat(?string $extension): static
+    {
+        $this->sourceFormat = $extension;
 
         return $this;
     }
@@ -238,17 +274,20 @@ final class Document implements DocumentInterface, \JsonSerializable
     /**
      * Fallback: render the first page of the source file as a thumbnail.
      *
+     * Not for a document re-opened from JSON: the application that knows
+     * its file calls `setMetadata('source_file', $path)` again.
+     *
      * @return array{data: string, mimeType: string, width: int, height: int}|null
      */
     private function thumbnailFromSourceFile(int $maxWidth, int $maxHeight, int $quality): ?array
     {
         $sourceFile = $this->metadata['source_file'] ?? null;
 
-        if ($sourceFile === null || ! is_string($sourceFile) || ! file_exists($sourceFile)) {
+        if ($this->foreignSourceFile || ! is_string($sourceFile) || ! file_exists($sourceFile)) {
             return null;
         }
 
-        return ThumbnailGenerator::fromFile($sourceFile, $maxWidth, $maxHeight, $quality);
+        return ThumbnailGenerator::fromFile($sourceFile, $maxWidth, $maxHeight, $quality, format: $this->sourceFormat);
     }
 
     /* -------------------------------------------------------------
@@ -326,6 +365,10 @@ final class Document implements DocumentInterface, \JsonSerializable
 
         if ($this->footer !== null) {
             $result['footer'] = $this->footer;
+        }
+
+        if ($this->watermark !== null) {
+            $result['watermark'] = $this->watermark;
         }
 
         if ($this->protection !== null) {

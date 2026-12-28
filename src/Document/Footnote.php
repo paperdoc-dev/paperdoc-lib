@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Paperdoc\Document;
 
-use Paperdoc\Factory\DocumentHydrator;
+use Paperdoc\Factory\Payload;
 
 final class Footnote implements \JsonSerializable
 {
@@ -20,7 +20,7 @@ final class Footnote implements \JsonSerializable
      */
     public static function fromArray(array $data): static
     {
-        return new static(DocumentHydrator::asString($data['text'] ?? null));
+        return new static(Payload::string($data, 'text'));
     }
 
     public function getText(): string

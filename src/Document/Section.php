@@ -8,7 +8,7 @@ use Paperdoc\Contracts\DocumentElementInterface;
 use Paperdoc\Document\Style\{PageSetup, ParagraphStyle, RunningElement, TextStyle};
 use Paperdoc\Document\Link\TextLink;
 use Paperdoc\Enum\{PageSize, VerticalAlignment};
-use Paperdoc\Factory\DocumentHydrator;
+use Paperdoc\Factory\{DocumentHydrator, Payload};
 
 final class Section implements \JsonSerializable
 {
@@ -65,32 +65,28 @@ final class Section implements \JsonSerializable
      */
     public static function fromArray(array $data): static
     {
-        $section = new static(DocumentHydrator::asString($data['name'] ?? null));
+        $section = new static(Payload::string($data, 'name', ''));
 
-        foreach (DocumentHydrator::asMap($data['metadata'] ?? null) as $key => $value) {
+        foreach (Payload::bag($data, 'metadata') as $key => $value) {
             $section->setMetadata($key, $value);
         }
 
         $section->setPageSetup(DocumentHydrator::pageSetupFromArrayOrNull($data['pageSetup'] ?? null));
-        $section->setHeader(DocumentHydrator::runningElementFromArrayOrNull($data['header'] ?? null));
-        $section->setFooter(DocumentHydrator::runningElementFromArrayOrNull($data['footer'] ?? null));
+        $section->setHeader(DocumentHydrator::runningElementFromArrayOrNull(Payload::map('header', $data['header'] ?? null)));
+        $section->setFooter(DocumentHydrator::runningElementFromArrayOrNull(Payload::map('footer', $data['footer'] ?? null)));
 
-        if (DocumentHydrator::asBool($data['headerHidden'] ?? null)) {
+        if (Payload::bool($data, 'headerHidden')) {
             $section->hideHeader();
         }
 
-        if (DocumentHydrator::asBool($data['footerHidden'] ?? null)) {
+        if (Payload::bool($data, 'footerHidden')) {
             $section->hideFooter();
         }
 
-        if (isset($data['verticalAlignment'])) {
-            $section->setVerticalAlignment(VerticalAlignment::from(DocumentHydrator::asString($data['verticalAlignment'])));
-        }
+        $section->setVerticalAlignment(Payload::enum($data, 'verticalAlignment', VerticalAlignment::TOP));
 
-        foreach (DocumentHydrator::asList($data['elements'] ?? null) as $elementData) {
-            if (is_array($elementData)) {
-                $section->addElement(DocumentHydrator::elementFromArray(DocumentHydrator::asMap($elementData)));
-            }
+        foreach (Payload::maps('elements', $data['elements'] ?? null) as $elementData) {
+            $section->addElement(DocumentHydrator::elementFromArray($elementData));
         }
 
         return $section;

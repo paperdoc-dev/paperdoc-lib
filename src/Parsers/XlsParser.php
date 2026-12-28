@@ -6,8 +6,10 @@ namespace Paperdoc\Parsers;
 
 use Paperdoc\Contracts\{DocumentInterface, ParserInterface};
 use Paperdoc\Document\{Document, Paragraph, Section, Table, TableCell, TableRow, TextRun};
+use Paperdoc\Exceptions\ParserException;
 use Paperdoc\Support\Cast;
-use Paperdoc\Support\Ole2\Ole2Reader;
+use Paperdoc\Support\Memory;
+use Paperdoc\Support\Ole2\{Ole2Reader, SummaryInformation};
 
 /**
  * Parser pour les fichiers .xls (Excel 97-2003, format BIFF8 binaire).
@@ -24,6 +26,7 @@ use Paperdoc\Support\Ole2\Ole2Reader;
 class XlsParser extends AbstractParser implements ParserInterface
 {
     private const RECORD_BOF        = 0x0809;
+    private const RECORD_EOF        = 0x000A;
     private const RECORD_BOUNDSHEET = 0x0085;
     private const RECORD_SST        = 0x00FC;
     private const RECORD_CONTINUE   = 0x003C;
@@ -36,6 +39,50 @@ class XlsParser extends AbstractParser implements ParserInterface
     private const RECORD_STRING     = 0x0207;
     private const RECORD_BOOLERR    = 0x0205;
 
+    /** Type, in its BOF record, of a substream holding a chart. */
+    private const SUBSTREAM_CHART = 0x0020;
+
+    /** Index of the last column of a BIFF8 sheet (IV); the field holds 16 bits. */
+    private const MAX_COLUMN = 255;
+
+    /**
+     * Positions a sheet may occupy once laid out as a table for each cell
+     * holding a value; the ones beyond that are padding.
+     */
+    private const MAX_POSITIONS_PER_CELL = 16;
+
+    /**
+     * Padding all the sheets of a workbook may take together before the
+     * blank columns of the next ones are left out: small sheets keep
+     * their exact layout however few cells hold a value, but neither one
+     * cell in the last column nor a long list of such sheets makes
+     * millions of blank cells.
+     */
+    private const MAX_PADDING = 50_000;
+
+    /**
+     * Padding allowed for the sheets that stay sparse without their blank
+     * columns, when PHP has no memory limit to compare them with (about
+     * 1 GiB).
+     */
+    private const MAX_PADDING_WITHOUT_MEMORY_LIMIT = 1_000_000;
+
+    /** The most memory a table cell takes, empty or not (measured: 750 to 832 bytes). */
+    private const BYTES_PER_TABLE_CELL = 832;
+
+    /** The same for a row, its cells apart (measured: 340 to 370 bytes). */
+    private const BYTES_PER_TABLE_ROW = 384;
+
+    /**
+     * Memory never given to a table: at least 4 MiB, and an eighth of the
+     * limit. PHP takes memory by blocks of 2 MiB, what earlier work left
+     * free in them is counted as available but not always usable, and the
+     * list PHP keeps of all objects is copied each time it doubles (up to
+     * 6 % of what the cells take, in one piece).
+     */
+    private const MIN_MEMORY_RESERVE = 4 * 1024 * 1024;
+    private const MEMORY_RESERVE_SHARE = 8;
+
     /** @var string[] */
     private array $sst = [];
 
@@ -45,6 +92,12 @@ class XlsParser extends AbstractParser implements ParserInterface
     /** @var string[] Sheet names */
     private array $sheetNames = [];
 
+    /** Padding taken so far by the sheets of the workbook. */
+    private int $padding = 0;
+
+    /** Whether a sheet of the workbook was given its blank columns. */
+    private bool $hasBlankColumns = false;
+
     public function supports(string $extension): bool
     {
         return strtolower($extension) === 'xls';
@@ -52,16 +105,22 @@ class XlsParser extends AbstractParser implements ParserInterface
 
     public function parse(string $filename): DocumentInterface
     {
+        return $this->guard($filename, fn (): DocumentInterface => $this->parseFile($filename));
+    }
+
+    private function parseFile(string $filename): DocumentInterface
+    {
         $this->assertFileReadable($filename);
 
         $ole = Ole2Reader::fromFile($filename);
         $document = new Document('xls');
         $document->setTitle(pathinfo($filename, PATHINFO_FILENAME));
 
-        $streamName = $ole->hasStream('Workbook') ? 'Workbook' : 'Book';
+        $streamName = $ole->hasStream('Workbook', false) ? 'Workbook' : 'Book';
 
-        if (! $ole->hasStream($streamName)) {
-            return $document;
+        // Un document vide passerait pour le contenu du fichier.
+        if (! $ole->hasStream($streamName, false)) {
+            throw new ParserException("Flux Workbook introuvable : {$filename} n'est pas un classeur Excel");
         }
 
         $stream = $ole->getStream($streamName);
@@ -69,23 +128,32 @@ class XlsParser extends AbstractParser implements ParserInterface
         $this->cellData = [];
         $this->sheetNames = [];
 
-        $this->parseRecords($stream);
-        $this->extractSummaryInfo($ole, $document);
+        try {
+            $this->parseRecords($stream);
+            $this->extractSummaryInfo($ole, $document);
 
-        foreach ($this->cellData as $sheetIdx => $rows) {
-            $sheetName = $this->sheetNames[$sheetIdx] ?? 'Sheet' . ($sheetIdx + 1);
-            $section = new Section($sheetName);
-            $table = $this->buildTable($rows);
+            try {
+                $sections = $this->buildSections(true);
+            } catch (ParserException $e) {
+                if (! $this->hasBlankColumns) {
+                    throw $e;
+                }
 
-            if ($table !== null) {
-                $section->addElement($table);
+                // The blank columns of the first sheets may have taken the
+                // room the values of this one need.
+                $sections = $this->buildSections(false);
+            }
+
+            foreach ($sections as $section) {
                 $document->addSection($section);
             }
+        } finally {
+            // The parser is kept by ParserFactory for the whole process:
+            // a file it gave up on must not stay in memory with it.
+            $this->sst = [];
+            $this->cellData = [];
+            $this->sheetNames = [];
         }
-
-        $this->sst = [];
-        $this->cellData = [];
-        $this->sheetNames = [];
 
         return $document;
     }
@@ -100,6 +168,7 @@ class XlsParser extends AbstractParser implements ParserInterface
         $len = strlen($stream);
         $currentSheet = -1;
         $bofCount = 0;
+        $depth = 0;
         $lastFormulaRow = -1;
         $lastFormulaCol = -1;
         $lastFormulaSheet = -1;
@@ -115,18 +184,40 @@ class XlsParser extends AbstractParser implements ParserInterface
 
             $data = substr($stream, $pos, $recordLen);
 
+            // A substream opened inside a sheet is a chart drawn on it: the
+            // cell records it holds are the cached values of its series,
+            // not cells of the sheet.
+            if ($depth > 1 && $recordType !== self::RECORD_BOF && $recordType !== self::RECORD_EOF) {
+                $pos += $recordLen;
+
+                continue;
+            }
+
             switch ($recordType) {
                 case self::RECORD_BOF:
-                    $bofCount++;
-                    if ($bofCount > 1) {
-                        $currentSheet++;
+                    // Nothing but a chart opens inside another substream:
+                    // anything else means that the EOF of the previous one
+                    // is missing.
+                    if ($this->readUint16($data, 2) !== self::SUBSTREAM_CHART) {
+                        $depth = 0;
                     }
+
+                    $depth++;
+                    if ($depth === 1) {
+                        $bofCount++;
+                        if ($bofCount > 1) {
+                            $currentSheet++;
+                        }
+                    }
+                    break;
+
+                case self::RECORD_EOF:
+                    $depth = max(0, $depth - 1);
                     break;
 
                 case self::RECORD_BOUNDSHEET:
                     if ($recordLen >= 8) {
-                        $name = $this->readBiffString($data, 6);
-                        $this->sheetNames[] = $name;
+                        $this->sheetNames[] = $this->readShortBiffString($data, 6);
                     }
                     break;
 
@@ -139,7 +230,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                         $row = $this->readUint16($data, 0);
                         $col = $this->readUint16($data, 2);
                         $sstIdx = $this->readUint32($data, 6);
-                        $this->cellData[$currentSheet][$row][$col] = $this->sst[$sstIdx] ?? '';
+                        $this->storeCell($currentSheet, $row, $col, $this->sst[$sstIdx] ?? '');
                     }
                     break;
 
@@ -148,7 +239,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                         $row = $this->readUint16($data, 0);
                         $col = $this->readUint16($data, 2);
                         $text = $this->readBiffString($data, 6);
-                        $this->cellData[$currentSheet][$row][$col] = $text;
+                        $this->storeCell($currentSheet, $row, $col, $text);
                     }
                     break;
 
@@ -157,7 +248,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                         $row = $this->readUint16($data, 0);
                         $col = $this->readUint16($data, 2);
                         $val = $this->unpackFloat(substr($data, 6, 8));
-                        $this->cellData[$currentSheet][$row][$col] = $this->formatNumber($val);
+                        $this->storeCell($currentSheet, $row, $col, $this->formatNumber($val));
                     }
                     break;
 
@@ -166,7 +257,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                         $row = $this->readUint16($data, 0);
                         $col = $this->readUint16($data, 2);
                         $val = $this->decodeRk($this->readUint32($data, 6));
-                        $this->cellData[$currentSheet][$row][$col] = $this->formatNumber($val);
+                        $this->storeCell($currentSheet, $row, $col, $this->formatNumber($val));
                     }
                     break;
 
@@ -180,7 +271,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                             $rkOffset = 4 + $i * 6 + 2;
                             if ($rkOffset + 4 <= $recordLen) {
                                 $val = $this->decodeRk($this->readUint32($data, $rkOffset));
-                                $this->cellData[$currentSheet][$row][$firstCol + $i] = $this->formatNumber($val);
+                                $this->storeCell($currentSheet, $row, $firstCol + $i, $this->formatNumber($val));
                             }
                         }
                     }
@@ -202,11 +293,11 @@ class XlsParser extends AbstractParser implements ParserInterface
                                 $lastFormulaSheet = $currentSheet;
                             } elseif ($resultType === 1) {
                                 $boolVal = ord($data[8]);
-                                $this->cellData[$currentSheet][$row][$col] = $boolVal ? 'TRUE' : 'FALSE';
+                                $this->storeCell($currentSheet, $row, $col, $boolVal ? 'TRUE' : 'FALSE');
                             }
                         } else {
                             $val = $this->unpackFloat(substr($data, 6, 8));
-                            $this->cellData[$currentSheet][$row][$col] = $this->formatNumber($val);
+                            $this->storeCell($currentSheet, $row, $col, $this->formatNumber($val));
                         }
                     }
                     break;
@@ -214,7 +305,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                 case self::RECORD_STRING:
                     if ($lastFormulaSheet >= 0) {
                         $text = $this->readBiffString($data, 0);
-                        $this->cellData[$lastFormulaSheet][$lastFormulaRow][$lastFormulaCol] = $text;
+                        $this->storeCell($lastFormulaSheet, $lastFormulaRow, $lastFormulaCol, $text);
                         $lastFormulaSheet = -1;
                     }
                     break;
@@ -226,7 +317,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                         $isError = ord($data[7]);
 
                         if ($isError === 0) {
-                            $this->cellData[$currentSheet][$row][$col] = ord($data[6]) ? 'TRUE' : 'FALSE';
+                            $this->storeCell($currentSheet, $row, $col, ord($data[6]) ? 'TRUE' : 'FALSE');
                         }
                     }
                     break;
@@ -234,6 +325,20 @@ class XlsParser extends AbstractParser implements ParserInterface
 
             $pos += $recordLen;
         }
+    }
+
+    /**
+     * Records a cell, unless its column is one the format does not have:
+     * such a record is damaged or hostile, and the table built from the
+     * sheet would be widened up to it.
+     */
+    private function storeCell(int $sheet, int $row, int $col, string $value): void
+    {
+        if ($col > self::MAX_COLUMN) {
+            return;
+        }
+
+        $this->cellData[$sheet][$row][$col] = $value;
     }
 
     /* =============================================================
@@ -251,21 +356,25 @@ class XlsParser extends AbstractParser implements ParserInterface
         $dataLen = strlen($data);
 
         for ($i = 0; $i < $totalStrings; $i++) {
-            if ($pos >= $dataLen) {
+            // A string always starts inside a record, but the formatting
+            // runs and phonetic data closing the previous one may run past
+            // the end of theirs: what is left to skip carries over to the
+            // next CONTINUE record (and past it if need be).
+            while ($pos >= $dataLen) {
                 $continued = $this->readContinue($stream, $nextPos);
 
                 if ($continued === null) {
-                    break;
+                    return;
                 }
 
+                $pos -= $dataLen;
                 $data = $continued['data'];
                 $dataLen = strlen($data);
                 $nextPos = $continued['nextPos'];
-                $pos = 0;
             }
 
             if ($pos + 3 > $dataLen) {
-                break;
+                return;
             }
 
             $charCount = $this->readUint16($data, $pos);
@@ -291,26 +400,7 @@ class XlsParser extends AbstractParser implements ParserInterface
 
             $byteCount = $isUnicode ? $charCount * 2 : $charCount;
 
-            if ($pos + $byteCount > $dataLen) {
-                $partial = substr($data, $pos);
-                $remaining = $byteCount - strlen($partial);
-
-                $continued = $this->readContinue($stream, $nextPos);
-
-                if ($continued !== null) {
-                    $partial .= substr($continued['data'], 0, $remaining);
-                    $data = $continued['data'];
-                    $dataLen = strlen($data);
-                    $nextPos = $continued['nextPos'];
-                    $pos = $remaining;
-                }
-
-                if ($isUnicode) {
-                    $this->sst[] = mb_convert_encoding($partial, 'UTF-8', 'UTF-16LE');
-                } else {
-                    $this->sst[] = mb_convert_encoding($partial, 'UTF-8', 'Windows-1252');
-                }
-            } else {
+            if ($pos + $byteCount <= $dataLen) {
                 $raw = substr($data, $pos, $byteCount);
                 $pos += $byteCount;
 
@@ -319,6 +409,54 @@ class XlsParser extends AbstractParser implements ParserInterface
                 } else {
                     $this->sst[] = mb_convert_encoding($raw, 'UTF-8', 'Windows-1252');
                 }
+            } else {
+                // The characters go on in one or several CONTINUE records.
+                // They are gathered as UTF-16 and converted once, so that a
+                // surrogate pair cut between two records is put back together.
+                $utf16 = '';
+                $remaining = $charCount;
+
+                while ($remaining > 0) {
+                    if ($pos >= $dataLen) {
+                        $continued = $this->readContinue($stream, $nextPos);
+
+                        if ($continued === null) {
+                            break;
+                        }
+
+                        $data = $continued['data'];
+                        $dataLen = strlen($data);
+                        $nextPos = $continued['nextPos'];
+                        $pos = 0;
+
+                        if ($dataLen === 0) {
+                            continue;
+                        }
+
+                        // Character data resumes with an option byte of its
+                        // own ([MS-XLS] 2.5.293): from there on the string
+                        // may be stored with the other character width.
+                        $isUnicode = (ord($data[0]) & 0x01) !== 0;
+                        $pos = 1;
+                    }
+
+                    $unit = $isUnicode ? 2 : 1;
+                    $take = min($remaining, intdiv($dataLen - $pos, $unit));
+
+                    if ($take === 0) {
+                        // Half a 16-bit character left: the record is damaged.
+                        $pos = $dataLen;
+
+                        continue;
+                    }
+
+                    $chunk = substr($data, $pos, $take * $unit);
+                    $utf16 .= $isUnicode ? $chunk : mb_convert_encoding($chunk, 'UTF-16LE', 'Windows-1252');
+                    $pos += $take * $unit;
+                    $remaining -= $take;
+                }
+
+                $this->sst[] = mb_convert_encoding($utf16, 'UTF-8', 'UTF-16LE');
             }
 
             $pos += $richTextRuns * 4;
@@ -353,9 +491,38 @@ class XlsParser extends AbstractParser implements ParserInterface
      |============================================================= */
 
     /**
-     * @param array<int, array<int, string>> $rows
+     * One section per sheet holding a value.
+     *
+     * @return list<Section>
+     *
+     * @throws ParserException
      */
-    private function buildTable(array $rows): ?Table
+    private function buildSections(bool $keepBlankColumns): array
+    {
+        $this->padding = 0;
+        $this->hasBlankColumns = false;
+        $sections = [];
+
+        foreach ($this->cellData as $sheetIdx => $rows) {
+            $sheetName = $this->sheetNames[$sheetIdx] ?? 'Sheet' . ($sheetIdx + 1);
+            $table = $this->buildTable($rows, $sheetName, $keepBlankColumns);
+
+            if ($table !== null) {
+                $section = new Section($sheetName);
+                $section->addElement($table);
+                $sections[] = $section;
+            }
+        }
+
+        return $sections;
+    }
+
+    /**
+     * @param array<int, array<int, string>> $rows
+     *
+     * @throws ParserException
+     */
+    private function buildTable(array $rows, string $sheetName, bool $keepBlankColumns): ?Table
     {
         if ($rows === []) {
             return null;
@@ -363,19 +530,50 @@ class XlsParser extends AbstractParser implements ParserInterface
 
         ksort($rows);
 
-        $maxCol = 0;
-        foreach ($rows as $cols) {
-            if ($cols === []) {
-                continue;
-            }
+        // The columns holding a value.
+        $columns = [];
+        $cellCount = 0;
 
-            $maxCol = max($maxCol, max(array_keys($cols)));
+        foreach ($rows as $cols) {
+            $columns += $cols;
+            $cellCount += count($cols);
         }
+
+        // Every row gets the same cells, one object per position.
+        $width = $columns === [] ? 1 : max(array_keys($columns)) + 1;
+        $padding = $this->paddingOf(count($rows) * $width, $cellCount);
+
+        if ($keepBlankColumns && $this->padding + $padding <= self::MAX_PADDING && $this->fits(count($rows), $width)) {
+            $layout = range(0, $width - 1);
+            $this->hasBlankColumns = $this->hasBlankColumns || $width > count($columns);
+        } else {
+            // Too many blank cells to give every position one: only the
+            // columns that hold a value are kept, in their order (rows
+            // without a value are never part of the table).
+            ksort($columns);
+            $layout = array_keys($columns);
+            $padding = $this->paddingOf(count($rows) * count($layout), $cellCount);
+
+            // Values scattered so that no two share a column still need a
+            // cell for every crossing.
+            if (Memory::limit() === null && $this->padding + $padding > self::MAX_PADDING_WITHOUT_MEMORY_LIMIT) {
+                throw $this->tooLarge($sheetName, $rows, $layout, $cellCount);
+            }
+        }
+
+        $this->padding += $padding;
 
         $table = new Table();
         $isFirst = true;
 
-        foreach ($rows as $rowIdx => $cols) {
+        foreach ($rows as $cols) {
+            // Checked as the table grows: running out of memory is a fatal
+            // error that no caller can catch, and an estimate made for the
+            // whole sheet would refuse some that do fit.
+            if (! $this->fits(1, count($layout))) {
+                throw $this->tooLarge($sheetName, $rows, $layout, $cellCount);
+            }
+
             $row = new TableRow();
 
             if ($isFirst) {
@@ -383,7 +581,7 @@ class XlsParser extends AbstractParser implements ParserInterface
                 $isFirst = false;
             }
 
-            for ($c = 0; $c <= $maxCol; $c++) {
+            foreach ($layout as $c) {
                 $cell = new TableCell();
                 $text = $cols[$c] ?? '';
                 $cell->addElement((new Paragraph())->addRun(new TextRun($text)));
@@ -396,79 +594,71 @@ class XlsParser extends AbstractParser implements ParserInterface
         return $table;
     }
 
+    /**
+     * Blank cells of a table beyond what its values allow it.
+     */
+    private function paddingOf(int $positions, int $cellCount): int
+    {
+        return max(0, $positions - self::MAX_POSITIONS_PER_CELL * $cellCount);
+    }
+
+    /**
+     * Whether that many rows can be built with the memory that is left.
+     */
+    private function fits(int $rows, int $columns): bool
+    {
+        $available = Memory::available();
+
+        if ($available === null) {
+            return true;
+        }
+
+        $reserve = max(self::MIN_MEMORY_RESERVE, intdiv((int) Memory::limit(), self::MEMORY_RESERVE_SHARE));
+
+        return $rows * ($columns * self::BYTES_PER_TABLE_CELL + self::BYTES_PER_TABLE_ROW) + $reserve <= $available;
+    }
+
+    /**
+     * @param array<int, array<int, string>> $rows
+     * @param list<int>                      $layout
+     */
+    private function tooLarge(string $sheetName, array $rows, array $layout, int $cellCount): ParserException
+    {
+        return new ParserException(sprintf(
+            'Feuille « %s » trop étendue pour être lue comme un tableau : %d cellules réparties sur %d lignes et %d colonnes',
+            $sheetName,
+            $cellCount,
+            count($rows),
+            count($layout),
+        ));
+    }
+
     /* =============================================================
      | Metadata
      |============================================================= */
 
     private function extractSummaryInfo(Ole2Reader $ole, Document $document): void
     {
-        if (! $ole->hasStream("\x05SummaryInformation")) {
+        if (! $ole->hasStream(SummaryInformation::STREAM, false)) {
             return;
         }
 
         try {
-            $data = $ole->getStream("\x05SummaryInformation");
-            $this->parseSummaryInfo($data, $document);
+            $summary = SummaryInformation::fromStream($ole->getStream(SummaryInformation::STREAM));
+
+            $title  = $summary->text(SummaryInformation::TITLE);
+            $author = $summary->text(SummaryInformation::AUTHOR);
         } catch (\Throwable) {
             // Non-critical
-        }
-    }
-
-    private function parseSummaryInfo(string $data, Document $document): void
-    {
-        if (strlen($data) < 48) {
             return;
         }
 
-        $offset = $this->readUint32($data, 44);
-
-        if ($offset + 8 > strlen($data)) {
-            return;
+        if ($title !== null) {
+            $document->setTitle($title);
         }
 
-        $numProps = $this->readUint32($data, $offset + 4);
-        $propBase = $offset + 8;
-
-        for ($i = 0; $i < $numProps && $propBase + $i * 8 + 8 <= strlen($data); $i++) {
-            $propId = $this->readUint32($data, $propBase + $i * 8);
-            $propOffset = $this->readUint32($data, $propBase + $i * 8 + 4);
-            $absOffset = $offset + $propOffset;
-
-            if ($absOffset + 8 > strlen($data)) {
-                continue;
-            }
-
-            $propType = $this->readUint32($data, $absOffset);
-
-            if ($propType !== 30 && $propType !== 31) {
-                continue;
-            }
-
-            $strLen = $this->readUint32($data, $absOffset + 4);
-
-            if ($strLen <= 0 || $absOffset + 8 + $strLen > strlen($data)) {
-                continue;
-            }
-
-            $str = rtrim(substr($data, $absOffset + 8, $strLen), "\x00");
-
-            if ($propType === 31) {
-                $str = mb_convert_encoding($str, 'UTF-8', 'UTF-16LE');
-            } elseif (! mb_check_encoding($str, 'UTF-8')) {
-                $str = mb_convert_encoding($str, 'UTF-8', 'Windows-1252');
-            }
-
-            $str = trim($str);
-
-            if ($str === '') {
-                continue;
-            }
-
-            match ($propId) {
-                2 => $document->setTitle($str),
-                4 => $document->setMetadata('author', $str),
-                default => null,
-            };
+        if ($author !== null) {
+            $document->setMetadata('author', $author);
         }
     }
 
@@ -502,6 +692,27 @@ class XlsParser extends AbstractParser implements ParserInterface
         return mb_convert_encoding($raw, 'UTF-8', 'Windows-1252');
     }
 
+    /**
+     * String whose length is held in one byte (ShortXLUnicodeString),
+     * the form of a sheet name in BOUNDSHEET.
+     */
+    private function readShortBiffString(string $data, int $offset): string
+    {
+        if ($offset + 2 > strlen($data)) {
+            return '';
+        }
+
+        $charCount = ord($data[$offset]);
+        $isUnicode = (ord($data[$offset + 1]) & 0x01) !== 0;
+        $raw = substr($data, $offset + 2, $isUnicode ? $charCount * 2 : $charCount);
+
+        if ($isUnicode) {
+            return mb_convert_encoding($raw, 'UTF-8', 'UTF-16LE');
+        }
+
+        return mb_convert_encoding($raw, 'UTF-8', 'Windows-1252');
+    }
+
     private function decodeRk(int $rk): float
     {
         $isDiv100 = ($rk & 0x01) !== 0;
@@ -521,13 +732,51 @@ class XlsParser extends AbstractParser implements ParserInterface
         return $isDiv100 ? $val / 100.0 : $val;
     }
 
+    /**
+     * Text of a number as a spreadsheet shows it: 15 significant digits,
+     * which is what hides the binary noise of a double (1234567.89 is
+     * stored as 1234567.8899999999), in plain notation as long as the
+     * magnitude allows.
+     *
+     * The forms it gives are the ones XlsRenderer stores as numbers again,
+     * integers of 16 digits or more apart.
+     */
     private function formatNumber(float $val): string
     {
-        if ($val == (int) $val && abs($val) < 1e15) {
+        // Spelled out: sprintf() drops the sign of -INF before PHP 8.4.
+        if (! is_finite($val)) {
+            return is_nan($val) ? 'NaN' : ($val > 0 ? 'INF' : '-INF');
+        }
+
+        $abs = abs($val);
+
+        // Integers a double holds exactly (below 2^53). The range is checked
+        // first: casting a larger float to int is undefined, and reported
+        // as such from PHP 8.5 on.
+        if ($abs < 9007199254740992.0 && floor($val) === $val) {
             return (string) (int) $val;
         }
 
-        return rtrim(rtrim(sprintf('%.10f', $val), '0'), '.');
+        // "H" is "G" whatever the decimal separator of the locale.
+        if ($abs >= 1e21 || $abs < 1e-10) {
+            return sprintf('%.15H', $val);
+        }
+
+        // The digits that identify the double, then zeros: 18 digits typed
+        // in a spreadsheet are 15 digits and three zeros, where the exact
+        // value of the double ends with others (...344992 for ...345000).
+        if ($abs >= 1e15) {
+            $text = sprintf('%.*H', -1, $val);
+
+            return preg_match('/^(-?\d)\.(\d+)E\+(\d+)$/D', $text, $m) === 1
+                ? $m[1] . str_pad($m[2], (int) $m[3], '0')
+                : $text;
+        }
+
+        $decimals = max(0, 14 - (int) floor(log10($abs)));
+        $text = sprintf('%.' . $decimals . 'F', $val);
+
+        return str_contains($text, '.') ? rtrim(rtrim($text, '0'), '.') : $text;
     }
 
     private function unpackFloat(string $bin): float

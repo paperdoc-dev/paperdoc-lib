@@ -39,7 +39,7 @@ PROMPT;
     /**
      * @param array<string, mixed> $config
      */
-    public function __construct(array $config, ?LlmProviderInterface $provider = null)
+    public function __construct(#[\SensitiveParameter] array $config, ?LlmProviderInterface $provider = null)
     {
         $this->provider = $provider ?? ProviderFactory::make($config);
         $this->options  = Cast::asMap($config['options'] ?? []);
@@ -121,27 +121,79 @@ JSON_SPEC;
         );
     }
 
-    /** @return array<string, mixed>|null */
+    /**
+     * The page an answer describes, whatever surrounds it (remarks, Markdown fence, array).
+     *
+     * Null when there is no page, or several: nothing tells which one is meant, and the text of
+     * the others would be lost.
+     *
+     * @return array<string, mixed>|null
+     */
     private function decodeJsonAnswer(string $answer): ?array
     {
-        $answer = trim($answer);
+        $pages = [];
+        $titles = [];
+        $offset = 0;
 
-        if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/s', $answer, $m)) {
-            $answer = $m[1];
-        }
-
-        if (! str_starts_with($answer, '{')) {
-            $start = strpos($answer, '{');
-            $end   = strrpos($answer, '}');
-            if ($start === false || $end === false || $end <= $start) {
+        while (preg_match('/(?:\[\s*)?\{\s*"/', $answer, $m, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $m[0][1];
+            $offset = $this->endOfJson($answer, $start);
+            if ($offset === null) {
+                // Cut short: the objects nested inside this one are not the page.
                 return null;
             }
-            $answer = substr($answer, $start, $end - $start + 1);
+
+            $decoded = json_decode(substr($answer, $start, $offset - $start), true);
+            if (! is_array($decoded)) {
+                continue;
+            }
+
+            $objects = array_is_list($decoded) ? $decoded : [$decoded];
+            if (array_filter($objects, self::holdsContent(...)) !== []) {
+                array_push($pages, ...$objects);
+            } elseif (array_key_exists('title', $decoded)) {
+                $titles[] = $decoded;
+            }
         }
 
-        $decoded = json_decode($answer, true);
+        // A cover page may come back as a title alone; next to a page it is an example or a remark.
+        $candidates = $pages !== [] ? $pages : $titles;
 
-        return is_array($decoded) ? Cast::asMap($decoded) : null;
+        return count($candidates) === 1 ? Cast::asMap($candidates[0]) : null;
+    }
+
+    /**
+     * Whether a decoded object describes a page, and is not some JSON quoted in a remark.
+     */
+    private static function holdsContent(mixed $object): bool
+    {
+        return is_array($object) && (array_key_exists('paragraphs', $object) || array_key_exists('tables', $object));
+    }
+
+    /**
+     * Offset just after the bracket that closes the one at $start; brackets inside strings do not count.
+     */
+    private function endOfJson(string $json, int $start): ?int
+    {
+        $depth = 0;
+        $isInString = false;
+
+        for ($i = $start, $length = strlen($json); $i < $length; $i++) {
+            $i += strcspn($json, $isInString ? '"\\' : '"{}[]', $i);
+            $char = $json[$i] ?? '';
+
+            if ($char === '\\') {
+                $i++;
+            } elseif ($char === '"') {
+                $isInString = ! $isInString;
+            } elseif ($char === '{' || $char === '[') {
+                $depth++;
+            } elseif (($char === '}' || $char === ']') && --$depth === 0) {
+                return $i + 1;
+            }
+        }
+
+        return null;
     }
 
     private function detectMediaType(string $path): string

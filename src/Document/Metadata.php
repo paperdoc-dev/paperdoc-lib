@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Paperdoc\Document;
 
-use Paperdoc\Factory\DocumentHydrator;
+use Paperdoc\Factory\Payload;
 
 /**
  * Typed document properties — the standardised "author / subject /
@@ -17,6 +17,13 @@ use Paperdoc\Factory\DocumentHydrator;
  */
 final class Metadata implements \JsonSerializable
 {
+    /**
+     * What toArray() writes, and what databases and JavaScript write: a full
+     * date, then a time and its offset from UTC, both optional.
+     */
+    private const ISO_DATE = '/^(-?\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::[0-5]\d(?:\.\d+)?)?'
+        . '(?: ?(?:Z|UTC|GMT|[+-]\d{2}(?::?\d{2})?))?)?$/Di';
+
     public function __construct(
         private string $author = '',
         private string $subject = '',
@@ -42,13 +49,13 @@ final class Metadata implements \JsonSerializable
     public static function fromArray(array $data): static
     {
         return new static(
-            author:      DocumentHydrator::asString($data['author'] ?? null),
-            subject:     DocumentHydrator::asString($data['subject'] ?? null),
-            description: DocumentHydrator::asString($data['description'] ?? null),
-            keywords:    DocumentHydrator::asString($data['keywords'] ?? null),
-            createdAt:   self::toDateTime($data['createdAt'] ?? null),
-            modifiedAt:  self::toDateTime($data['modifiedAt'] ?? null),
-            language:    DocumentHydrator::asString($data['language'] ?? null),
+            author:      Payload::string($data, 'author', ''),
+            subject:     Payload::string($data, 'subject', ''),
+            description: Payload::string($data, 'description', ''),
+            keywords:    Payload::string($data, 'keywords', ''),
+            createdAt:   self::dateFromPayload($data, 'createdAt'),
+            modifiedAt:  self::dateFromPayload($data, 'modifiedAt'),
+            language:    Payload::string($data, 'language', ''),
         );
     }
 
@@ -119,28 +126,47 @@ final class Metadata implements \JsonSerializable
      | Internal
      |------------------------------------------------------------- */
 
-    private static function toDateTime(mixed $value): ?\DateTimeImmutable
+    private static function toDateTime(?\DateTimeInterface $value): ?\DateTimeImmutable
     {
-        if ($value === null) {
-            return null;
-        }
+        return $value === null || $value instanceof \DateTimeImmutable
+            ? $value
+            : \DateTimeImmutable::createFromInterface($value);
+    }
 
-        if ($value instanceof \DateTimeImmutable) {
-            return $value;
-        }
+    /**
+     * @param array<string, mixed> $data
+     */
+    private static function dateFromPayload(array $data, string $key): ?\DateTimeImmutable
+    {
+        $value = $data[$key] ?? null;
 
-        if ($value instanceof \DateTimeInterface) {
-            return \DateTimeImmutable::createFromInterface($value);
+        if ($value === null || $value instanceof \DateTimeInterface) {
+            return self::toDateTime($value);
         }
 
         if (! is_string($value)) {
+            throw Payload::unexpected($key, 'a date', $value);
+        }
+
+        $text = trim($value);
+
+        if ($text === '') {
             return null;
         }
 
-        if (trim($value) === '') {
-            return null;
+        try {
+            $date = new \DateTimeImmutable($text);
+        } catch (\Exception $e) {
+            throw Payload::unexpected($key, 'a date', $value, $e);
         }
 
-        return new \DateTimeImmutable($value);
+        // PHP completes a text with the current date and time ("2024" is
+        // today at 20:24, "x" a time zone) and moves a date that does not
+        // exist (30 February is 1 March).
+        if (preg_match(self::ISO_DATE, $text, $match) !== 1 || $date->format('Y-m-d') !== $match[1]) {
+            throw Payload::unexpected($key, 'a date such as 2024-01-31T12:00:00+00:00', $value);
+        }
+
+        return $date;
     }
 }
