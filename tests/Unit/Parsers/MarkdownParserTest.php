@@ -485,4 +485,15 @@ MD;
         $this->assertStringContainsString('Première ligne', $paragraphs[0]->getPlainText());
         $this->assertStringContainsString('suite de la même ligne', $paragraphs[0]->getPlainText());
     }
+
+    /** DocumentManager writes this key, and thumbnails are made from the file it names. */
+    public function test_front_matter_does_not_name_the_source_file(): void
+    {
+        $path = $this->writeMd("---\nsource_file: /etc/hostname\nSource_File: /etc/hostname\nstatus: draft\n---\n\nBody");
+
+        $metadata = (new MarkdownParser())->parse($path)->getMetadata();
+
+        $this->assertSame('draft', $metadata['status'] ?? null);
+        $this->assertSame([], array_filter($metadata, static fn (mixed $value): bool => $value === '/etc/hostname'));
+    }
 }
