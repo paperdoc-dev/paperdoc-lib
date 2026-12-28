@@ -10,6 +10,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Changes merged into `main` but not yet tagged.
 
+## [1.2.1] — 2026-12-28
+
+### Security
+
+- **Markdown output no longer tells the path of the source file.** A
+  document opened from a file was written with
+  `source_file: /absolute/path/…` in its front matter. The other formats
+  never had it. `getMetadata()['source_file']` and the JSON of a document,
+  which keep everything, are unchanged.
+
 ## [1.2.0] — 2026-12-28
 
 > **Before upgrading**, read "Changed": some files that used to give an
@@ -1520,7 +1530,8 @@ Same code as 1.1.2, which only added the changelog entry above.
 
 ---
 
-[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/paperdoc-dev/paperdoc-lib/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.2.1
 [1.2.0]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.2.0
 [1.1.5]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.5
 [1.1.4]: https://github.com/paperdoc-dev/paperdoc-lib/releases/tag/v1.1.4
