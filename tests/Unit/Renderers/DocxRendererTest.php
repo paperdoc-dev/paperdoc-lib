@@ -17,7 +17,7 @@ class DocxRendererTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->tmp = tempnam(sys_get_temp_dir(), 'paperdoc_docx_test_') . '.docx';
+        $this->tmp = sys_get_temp_dir() . '/' . uniqid('paperdoc_docx_test_', true) . '.docx';
     }
 
     protected function tearDown(): void

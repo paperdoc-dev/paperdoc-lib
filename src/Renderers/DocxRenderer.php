@@ -23,12 +23,17 @@ use Paperdoc\Document\{
     TableCell,
     TableRow,
     TextRun,
+    TextZone,
 };
 use Paperdoc\Document\Link\TextLink;
-use Paperdoc\Document\Style\{ParagraphStyle, TextStyle};
+use Paperdoc\Document\Style\{PageSetup, ParagraphStyle, TextStyle};
 use Paperdoc\Enum\Alignment;
+use Paperdoc\Exceptions\RendererException;
 use Paperdoc\Support\Cast;
+use Paperdoc\Support\Color;
+use Paperdoc\Support\ImageSource;
 use Paperdoc\Support\TextDirection;
+use Paperdoc\Support\Xml;
 
 /**
  * Native DOCX renderer producing a valid Office Open XML
@@ -45,11 +50,25 @@ class DocxRenderer extends AbstractRenderer
     private const NS_W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     private const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
-    // Letter page (12240 twips) − 2×1" margin (1440 each) = 9360 twips.
-    private const CONTENT_WIDTH_TWIPS = 9360;
+    // US Letter with 1" margins: the page of a document that asks for none.
+    private const DEFAULT_PAGE_WIDTH_TWIPS = 12240;
+    private const DEFAULT_PAGE_HEIGHT_TWIPS = 15840;
+    private const MARGIN_TWIPS = 1440;
+    // Page sides Word accepts: 0.1" to 22".
+    private const MIN_PAGE_TWIPS = 144;
+    private const MAX_PAGE_TWIPS = 31680;
+
+    // Columns Word allows in a table.
+    private const MAX_TABLE_COLUMNS = 63;
+
+    // Abstract numbering definitions: one for the bullet lists, then one
+    // per nesting rank of the ordered lists.
+    private const BULLET_ABSTRACT_ID = 1;
+    private const FIRST_ORDERED_ABSTRACT_ID = 2;
+
     private const EMU_PER_PIXEL = 9525;
-    // 1 twip = 635 EMU (914400 EMU/inch ÷ 1440 twips/inch).
-    private const CONTENT_WIDTH_EMU = 9360 * 635;
+    // 914400 EMU/inch ÷ 1440 twips/inch.
+    private const EMU_PER_TWIP = 635;
 
     /* -------------------------------------------------------------
      | Per-render state (reset in buildDocx)
@@ -58,14 +77,26 @@ class DocxRenderer extends AbstractRenderer
     private int $bookmarkSeq = 0;
     private int $relSeq = 1;
 
+    /** @var array<string, string> heading / bookmark id => Word bookmark name */
+    private array $bookmarkNames = [];
+
+    /** @var array<string, true> bookmark names given out, lower-cased */
+    private array $bookmarkNamesTaken = [];
+
+    /** @var array<string, int> first characters of a bookmark name, lower-cased => last number appended to one of them */
+    private array $bookmarkNumbers = [];
+
     /** @var array<string, array{type: string, target: string, targetMode?: string}> */
     private array $relationships = [];
 
     /** @var array<string, array{id: int, mimeType: string, data: string, extension: string}> */
     private array $images = [];
 
-    /** @var array<int, array{type: string, start: int}> one "num" entry per list in the document */
+    /** @var array<int, array{abstractId: int, start: int|null, level: int}> one "num" entry per list in the document */
     private array $lists = [];
+
+    /** Ordered lists being written: the one at hand and those around it. */
+    private int $openOrderedLists = 0;
 
     private ?string $headerXml = null;
     private ?string $footerXml = null;
@@ -78,16 +109,30 @@ class DocxRenderer extends AbstractRenderer
     private int $columnCount = 1;
     private float $columnGapPt = 18.0;
 
+    private int $pageWidthTwips = self::DEFAULT_PAGE_WIDTH_TWIPS;
+    private int $pageHeightTwips = self::DEFAULT_PAGE_HEIGHT_TWIPS;
+
     public function getFormat(): string { return 'docx'; }
 
     public function render(DocumentInterface $document): string
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'paperdoc_docx_');
+        // Silenced: it falls back to another directory with a notice.
+        $tmp = @tempnam(sys_get_temp_dir(), 'paperdoc_docx_');
+
+        if ($tmp === false) {
+            throw new RendererException('Unable to create a temporary file for the DOCX');
+        }
 
         try {
             $this->buildDocx($document, $tmp);
 
-            return file_get_contents($tmp) ?: '';
+            $bytes = @file_get_contents($tmp);
+
+            if ($bytes === false) {
+                throw new RendererException("Unable to read back DOCX file: {$tmp}");
+            }
+
+            return $bytes;
         } finally {
             @unlink($tmp);
         }
@@ -101,15 +146,15 @@ class DocxRenderer extends AbstractRenderer
 
     private function buildDocx(DocumentInterface $document, string $filename): void
     {
-        if (file_exists($filename)) {
-            @unlink($filename);
-        }
-
         $this->bookmarkSeq  = 0;
+        $this->bookmarkNames = [];
+        $this->bookmarkNamesTaken = [];
+        $this->bookmarkNumbers = [];
         $this->relSeq       = 1;
         $this->relationships = [];
         $this->images       = [];
         $this->lists        = [];
+        $this->openOrderedLists = 0;
         $this->headerXml    = null;
         $this->footerXml    = null;
         $this->headerRelId  = null;
@@ -117,38 +162,59 @@ class DocxRenderer extends AbstractRenderer
         $this->documentFootnotes = [];
         $this->columnCount = 1;
         $this->columnGapPt = 18.0;
-
-        $zip = new \ZipArchive();
-
-        if ($zip->open($filename, \ZipArchive::CREATE) !== true) {
-            throw new \RuntimeException("Unable to create DOCX file: {$filename}");
-        }
+        $this->pageWidthTwips = self::DEFAULT_PAGE_WIDTH_TWIPS;
+        $this->pageHeightTwips = self::DEFAULT_PAGE_HEIGHT_TWIPS;
 
         $bodyXml = $this->buildDocumentBody($document);
         $this->prepareRunningElements($document);
 
-        $zip->addFromString('word/document.xml', $this->wrapDocument($bodyXml));
+        $parts = ['word/document.xml' => $this->wrapDocument($bodyXml)];
 
         if ($this->headerXml !== null) {
-            $zip->addFromString('word/header1.xml', $this->headerXml);
+            $parts['word/header1.xml'] = $this->headerXml;
         }
         if ($this->footerXml !== null) {
-            $zip->addFromString('word/footer1.xml', $this->footerXml);
+            $parts['word/footer1.xml'] = $this->footerXml;
         }
-        $zip->addFromString('word/styles.xml', $this->buildStyles());
-        $zip->addFromString('word/numbering.xml', $this->buildNumbering());
-        $zip->addFromString('word/_rels/document.xml.rels', $this->buildDocumentRels());
-        $zip->addFromString('_rels/.rels', $this->buildRootRels());
-        $zip->addFromString('[Content_Types].xml', $this->buildContentTypes());
-        $zip->addFromString('docProps/core.xml', $this->buildCoreProps($document));
-        $zip->addFromString('docProps/app.xml', $this->buildAppProps());
+        $parts['word/styles.xml'] = $this->buildStyles();
+        $parts['word/numbering.xml'] = $this->buildNumbering();
+        $parts['word/_rels/document.xml.rels'] = $this->buildDocumentRels();
+        $parts['_rels/.rels'] = $this->buildRootRels();
+        $parts['[Content_Types].xml'] = $this->buildContentTypes();
+        $parts['docProps/core.xml'] = $this->buildCoreProps($document);
+        $parts['docProps/app.xml'] = $this->buildAppProps();
 
         foreach ($this->images as $image) {
-            $zip->addFromString('word/media/image' . $image['id'] . '.' . $image['extension'], $image['data']);
+            $parts['word/media/image' . $image['id'] . '.' . $image['extension']] = $image['data'];
         }
 
-        if ($zip->close() !== true) {
-            throw new \RuntimeException("Unable to finalize DOCX file: {$filename}");
+        // Only now that everything is rendered: a document that cannot be
+        // must not cost the file it was to replace.
+        if (file_exists($filename)) {
+            @unlink($filename);
+        }
+
+        $zip = new \ZipArchive();
+
+        if ($zip->open($filename, \ZipArchive::CREATE) !== true) {
+            throw new RendererException("Unable to create DOCX file: {$filename}");
+        }
+
+        foreach ($parts as $name => $content) {
+            if ($zip->addFromString($name, $content) !== true) {
+                // Closing would write the parts added so far: a package
+                // with a part missing must not be left behind.
+                @$zip->close();
+                @unlink($filename);
+
+                throw new RendererException("Unable to write {$name} to DOCX file: {$filename}");
+            }
+        }
+
+        // Silenced: the failure is reported by the exception, the PHP
+        // warning would say it a second time.
+        if (@$zip->close() !== true) {
+            throw new RendererException("Unable to finalize DOCX file: {$filename}");
         }
     }
 
@@ -179,6 +245,9 @@ class DocxRenderer extends AbstractRenderer
             return '<w:p/>';
         }
 
+        // Before anything is rendered: table and image widths depend on it.
+        $this->resolvePageSize($sections);
+
         $xml = '';
 
         foreach ($sections as $section) {
@@ -193,13 +262,67 @@ class DocxRenderer extends AbstractRenderer
         if ($this->documentFootnotes !== []) {
             $xml .= '<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="6" w:space="1" w:color="999999"/></w:pBdr></w:pPr></w:p>';
             foreach ($this->documentFootnotes as $i => $text) {
-                $xml .= '<w:p><w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">'
-                    . $this->escapeXml(sprintf('[%d] %s', $i + 1, $text))
-                    . '</w:t></w:r></w:p>';
+                $xml .= '<w:p><w:r><w:rPr><w:sz w:val="18"/></w:rPr>'
+                    . $this->renderRunText(sprintf('[%d] %s', $i + 1, $text), true)
+                    . '</w:r></w:p>';
             }
         }
 
         return $xml;
+    }
+
+    /**
+     * The package has one section for the whole document, so one page
+     * size: that of the first section that asks for one.
+     *
+     * A PageSetup is also created behind the scenes by setColumnCount()
+     * or setPagePadding(). Its default dimensions are then nobody's
+     * choice, and they do not replace the US Letter default.
+     *
+     * @param array<Section> $sections
+     */
+    private function resolvePageSize(array $sections): void
+    {
+        $untouched = new PageSetup();
+
+        foreach ($sections as $section) {
+            $setup = $section->getPageSetup();
+
+            if ($setup === null || ! ($setup->getWidth() > 0 && $setup->getHeight() > 0)) {
+                continue;
+            }
+
+            if ($setup->getSize() === null
+                && $setup->getWidth() === $untouched->getWidth()
+                && $setup->getHeight() === $untouched->getHeight()) {
+                continue;
+            }
+
+            $this->pageWidthTwips  = $this->pageSideTwips($setup->getWidth());
+            $this->pageHeightTwips = $this->pageSideTwips($setup->getHeight());
+
+            return;
+        }
+    }
+
+    private function pageSideTwips(float $points): int
+    {
+        return (int) round(max(self::MIN_PAGE_TWIPS, min(self::MAX_PAGE_TWIPS, $points * 20)));
+    }
+
+    /**
+     * Margin of a page side: 1", less on a page too small for it. The
+     * padding of a PageSetup is not used: it belongs to one section (0 on
+     * a full-bleed cover) while this margin applies to all the pages.
+     */
+    private function marginTwips(int $pageSideTwips): int
+    {
+        return min(self::MARGIN_TWIPS, intdiv($pageSideTwips, 4));
+    }
+
+    private function contentWidthTwips(): int
+    {
+        return $this->pageWidthTwips - 2 * $this->marginTwips($this->pageWidthTwips);
     }
 
     private function renderSection(Section $section): string
@@ -225,10 +348,27 @@ class DocxRenderer extends AbstractRenderer
             $element instanceof Table          => $this->renderTable($element),
             $element instanceof Image          => $this->renderImageBlock($element),
             $element instanceof HorizontalRule => $this->renderHorizontalRule($element),
+            $element instanceof TextZone       => $this->renderTextZone($element, $indentTwips),
             $element instanceof \Paperdoc\Document\TableOfContents => $this->renderTableOfContents($element),
             $element instanceof PageBreak      => '<w:p><w:r><w:br w:type="page"/></w:r></w:p>',
             default                            => '',
         };
+    }
+
+    /**
+     * A zone is positioned on the page in PDF and HTML only. Its text is
+     * still part of the document: here its paragraphs are written in the
+     * text flow, where the zone stands among the elements.
+     */
+    private function renderTextZone(TextZone $zone, int $indentTwips = 0): string
+    {
+        $xml = '';
+
+        foreach ($zone->getParagraphs() as $paragraph) {
+            $xml .= $this->renderParagraph($paragraph, $indentTwips);
+        }
+
+        return $xml;
     }
 
     /**
@@ -240,8 +380,8 @@ class DocxRenderer extends AbstractRenderer
         $xml = '';
 
         if ($toc->getTitle() !== '') {
-            $xml .= '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">'
-                . $this->escapeXml($toc->getTitle()) . '</w:t></w:r></w:p>';
+            $xml .= '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r>'
+                . $this->renderRunText($toc->getTitle(), true) . '</w:r></w:p>';
         }
 
         $instr = sprintf(' TOC \o "1-%d" \h \z \u ', $toc->getMaxLevel());
@@ -265,13 +405,7 @@ class DocxRenderer extends AbstractRenderer
      */
     private function renderHorizontalRule(HorizontalRule $rule): string
     {
-        $color = ltrim($rule->getColor(), '#');
-        if (strlen($color) === 3) {
-            $color = $color[0] . $color[0] . $color[1] . $color[1] . $color[2] . $color[2];
-        }
-        if (strlen($color) !== 6) {
-            $color = '999999';
-        }
+        $color = Color::toHex($rule->getColor()) ?? '999999';
 
         // Word's "sz" border attribute is in eighths-of-a-point. We
         // clamp to the practical Word range [4..96] so the rule is
@@ -283,15 +417,16 @@ class DocxRenderer extends AbstractRenderer
         $before = (int) round($rule->getMarginTop() * 20.0);
         $after  = (int) round($rule->getMarginBottom() * 20.0);
 
+        // pBdr precedes spacing in the pPr sequence.
         return sprintf(
             '<w:p><w:pPr>'
-            . '<w:spacing w:before="%d" w:after="%d"/>'
             . '<w:pBdr><w:bottom w:val="single" w:sz="%d" w:space="1" w:color="%s"/></w:pBdr>'
+            . '<w:spacing w:before="%d" w:after="%d"/>'
             . '</w:pPr></w:p>',
-            $before,
-            $after,
             $sz,
             $color,
+            $before,
+            $after,
         );
     }
 
@@ -356,23 +491,19 @@ class DocxRenderer extends AbstractRenderer
         bool $indentFromStyleOnly = false,
         bool $rtl = false,
     ): string {
-        $parts = '';
-
-        // <w:bidi/> pose le sens du paragraphe : Word applique alors
-        // l'algorithme bidirectionnel et aligne à droite par défaut.
-        if ($rtl) {
-            $parts .= '<w:bidi/>';
-        }
+        $pStyle = '';
+        $jc = '';
+        $spacing = '';
 
         if ($extraStyleId !== null) {
-            $parts .= '<w:pStyle w:val="' . $extraStyleId . '"/>';
+            $pStyle = '<w:pStyle w:val="' . $extraStyleId . '"/>';
         }
 
         if ($style !== null) {
             $heading = $style->getHeadingLevel();
 
             if ($extraStyleId === null && $heading !== null && $heading >= 1 && $heading <= 6) {
-                $parts .= '<w:pStyle w:val="Heading' . $heading . '"/>';
+                $pStyle = '<w:pStyle w:val="Heading' . $heading . '"/>';
             }
 
             $alignmentVal = match ($style->getAlignment()) {
@@ -383,10 +514,9 @@ class DocxRenderer extends AbstractRenderer
             };
 
             if ($alignmentVal !== null) {
-                $parts .= '<w:jc w:val="' . $alignmentVal . '"/>';
+                $jc = '<w:jc w:val="' . $alignmentVal . '"/>';
             }
 
-            $spacing = '';
             if ($style->getSpaceBefore() > 0) {
                 $spacing .= ' w:before="' . (int) round($style->getSpaceBefore() * 20) . '"';
             }
@@ -397,16 +527,30 @@ class DocxRenderer extends AbstractRenderer
                 $spacing .= ' w:line="' . (int) round($style->getLineSpacing() * 240) . '" w:lineRule="auto"';
             }
             if ($spacing !== '') {
-                $parts .= '<w:spacing' . $spacing . '/>';
+                $spacing = '<w:spacing' . $spacing . '/>';
             }
         }
+
+        // pPr is a sequence (ECMA-376 Part 1, §17.3.1.26): Word expects
+        // pStyle, bidi, spacing, ind, jc and rPr in that order.
+        $parts = $pStyle;
+
+        // <w:bidi/> pose le sens du paragraphe : Word applique alors
+        // l'algorithme bidirectionnel et aligne à droite par défaut.
+        if ($rtl) {
+            $parts .= '<w:bidi/>';
+        }
+
+        $parts .= $spacing;
 
         if ($indent > 0 && ! $indentFromStyleOnly) {
             $parts .= '<w:ind w:left="' . $indent . '"/>';
         }
 
+        $parts .= $jc;
+
         if ($preserveSpaces) {
-            $parts = '<w:rPr><w:noProof/></w:rPr>' . $parts;
+            $parts .= '<w:rPr><w:noProof/></w:rPr>';
         }
 
         return $parts === '' ? '' : '<w:pPr>' . $parts . '</w:pPr>';
@@ -418,11 +562,19 @@ class DocxRenderer extends AbstractRenderer
 
     private function renderList(ListBlock $list, int $depth, int $baseIndent = 0): string
     {
-        $numId = $this->registerList($list);
+        $numId = $this->registerList($list, $depth);
         $xml = '';
+
+        if ($list->isOrdered()) {
+            $this->openOrderedLists++;
+        }
 
         foreach ($list->getItems() as $item) {
             $xml .= $this->renderListItem($item, $numId, $depth, $baseIndent);
+        }
+
+        if ($list->isOrdered()) {
+            $this->openOrderedLists--;
         }
 
         return $xml;
@@ -461,11 +613,21 @@ class DocxRenderer extends AbstractRenderer
         return $xml;
     }
 
-    private function registerList(ListBlock $list): int
+    /**
+     * Lists that use the same abstract definition at the same level share
+     * one counter. An ordered list inside another one can sit at the same
+     * level (in a blockquote or a table cell of an item, or past the ninth
+     * level) and the outer list would go on from the numbers of the inner
+     * one: each takes the definition of its nesting rank.
+     */
+    private function registerList(ListBlock $list, int $depth): int
     {
         $this->lists[] = [
-            'type'  => $list->isOrdered() ? ListBlock::STYLE_ORDERED : ListBlock::STYLE_BULLET,
-            'start' => $list->getStart(),
+            'abstractId' => $list->isOrdered()
+                ? self::FIRST_ORDERED_ABSTRACT_ID + $this->openOrderedLists
+                : self::BULLET_ABSTRACT_ID,
+            'start' => $list->isOrdered() ? $list->getStart() : null,
+            'level' => min(8, $depth),
         ];
 
         return count($this->lists);
@@ -529,16 +691,7 @@ class DocxRenderer extends AbstractRenderer
 
         $xml .= '<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/></w:rPr>';
 
-        $first = true;
-        foreach ($lines as $line) {
-            if (! $first) {
-                $xml .= '<w:br/>';
-            }
-            $first = false;
-
-            $xml .= '<w:t xml:space="preserve">' . $this->escapeXml($line) . '</w:t>';
-        }
-
+        $xml .= $this->renderRunText(implode("\n", $lines), true);
         $xml .= '</w:r></w:p>';
 
         return $xml;
@@ -555,7 +708,7 @@ class DocxRenderer extends AbstractRenderer
     private function wrapBookmark(string $id): array
     {
         $bookmarkId = $this->bookmarkSeq++;
-        $name = $this->sanitiseBookmarkName($id);
+        $name = $this->bookmarkName($id);
 
         return [
             '<w:bookmarkStart w:id="' . $bookmarkId . '" w:name="' . $this->escapeXml($name) . '"/>',
@@ -563,15 +716,53 @@ class DocxRenderer extends AbstractRenderer
         ];
     }
 
+    /**
+     * The Word bookmark name standing for an id, the same for the bookmark
+     * and for every link that points to it (a link may be rendered before
+     * its target). Two ids can reduce to the same 40 characters, and Word
+     * compares names without regard to case: the second one to come gets
+     * a numbered name.
+     */
+    private function bookmarkName(string $id): string
+    {
+        if (isset($this->bookmarkNames[$id])) {
+            return $this->bookmarkNames[$id];
+        }
+
+        $base = $this->sanitiseBookmarkName($id);
+        $name = $base;
+
+        // The number takes the place of the last characters of a long name.
+        // Names that only differ there share one counter: with a counter
+        // each, they would all try the same numbers again from the start.
+        $prefix = mb_strtolower(mb_substr($base, 0, 30));
+
+        while (isset($this->bookmarkNamesTaken[mb_strtolower($name)])) {
+            $n = ($this->bookmarkNumbers[$prefix] ?? 1) + 1;
+            $this->bookmarkNumbers[$prefix] = $n;
+
+            $suffix = '_' . $n;
+            $name = mb_substr($base, 0, 40 - strlen($suffix)) . $suffix;
+        }
+
+        $this->bookmarkNamesTaken[mb_strtolower($name)] = true;
+
+        return $this->bookmarkNames[$id] = $name;
+    }
+
     private function sanitiseBookmarkName(string $id): string
     {
-        $clean = preg_replace('/[^A-Za-z0-9_]/', '_', $id) ?? $id;
+        // Letters and digits of any script are allowed in a bookmark name.
+        // The Unicode pattern gives null for an id that is not UTF-8.
+        $clean = preg_replace('/[^\p{L}\p{M}\p{Nd}_]/u', '_', $id)
+            ?? preg_replace('/[^A-Za-z0-9_]/', '_', $id)
+            ?? $id;
 
-        if ($clean === '' || ! preg_match('/^[A-Za-z_]/', $clean)) {
+        if ($clean === '' || preg_match('/^[\p{L}_]/u', $clean) !== 1) {
             $clean = '_' . $clean;
         }
 
-        return substr($clean, 0, 40);
+        return mb_substr($clean, 0, 40);
     }
 
     private function renderImageBlock(Image $image): string
@@ -580,17 +771,19 @@ class DocxRenderer extends AbstractRenderer
         $mime = $image->getMimeType();
 
         if ($data === null || $mime === null) {
-            if ($image->getSrc() === '' || ! @file_exists($image->getSrc())) {
-                return '';
-            }
+            // The source may come from a parsed document: only a local
+            // file that is an image by content is copied into the package.
+            $data = ImageSource::read($image->getSrc());
 
-            $loaded = @file_get_contents($image->getSrc());
-            if ($loaded === false) {
+            if ($data === null) {
                 return '';
             }
-            $data = $loaded;
-            $mime = $this->detectMime($image->getSrc()) ?? 'image/png';
         }
+
+        // What the bytes are, not what the file name or the caller says;
+        // the declared type only stands for formats that cannot be
+        // recognised (EMF, WMF).
+        $mime = ImageSource::mimeType($data) ?? $mime ?? 'image/png';
 
         $ext = $this->extensionForMime($mime);
         $imgId = count($this->images) + 1;
@@ -613,8 +806,9 @@ class DocxRenderer extends AbstractRenderer
 
         // Cap to content area to prevent overflow / text reflow issues
         // in Word and LibreOffice.
-        if ($cx > self::CONTENT_WIDTH_EMU) {
-            $scale = self::CONTENT_WIDTH_EMU / $cx;
+        $maxCx = $this->contentWidthTwips() * self::EMU_PER_TWIP;
+        if ($cx > $maxCx) {
+            $scale = $maxCx / $cx;
             $cx = (int) round($cx * $scale);
             $cy = (int) round($cy * $scale);
         }
@@ -704,7 +898,7 @@ class DocxRenderer extends AbstractRenderer
         if ($run->getFootnote() !== null) {
             $this->documentFootnotes[] = $run->getFootnote()->getText();
             $number = count($this->documentFootnotes);
-            $footnoteXml = '<w:r><w:rPr><w:vertAlign w:val="superscript"/><w:sz w:val="16"/></w:rPr>'
+            $footnoteXml = '<w:r><w:rPr><w:sz w:val="16"/><w:vertAlign w:val="superscript"/></w:rPr>'
                 . '<w:t>' . $this->escapeXml('[' . $number . ']') . '</w:t></w:r>';
         }
 
@@ -718,26 +912,43 @@ class DocxRenderer extends AbstractRenderer
             $xml .= $rPr;
         }
 
-        $parts = preg_split('/(\r\n|\r|\n)/', $text) ?: [$text];
-        $first = true;
-        foreach ($parts as $chunk) {
-            if (! $first) {
-                $xml .= '<w:br/>';
-            }
-            $first = false;
-
-            if ($chunk === '') {
-                continue;
-            }
-
-            $needsPreserve = $chunk !== trim($chunk, " \t");
-            $space = $needsPreserve ? ' xml:space="preserve"' : '';
-            $xml .= '<w:t' . $space . '>' . $this->escapeXml($chunk) . '</w:t>';
-        }
-
+        $xml .= $this->renderRunText($text);
         $xml .= '</w:r>';
 
         return $xml . $footnoteXml;
+    }
+
+    /**
+     * Text inside a <w:r>, its line breaks and tabs written as the elements
+     * WordprocessingML has for them: a tab left as a character is mere
+     * white space, shown as one space.
+     *
+     * Vertical tab is the soft return of text copied out of Word or Excel,
+     * form feed the page separator of extracted PDF text: XML cannot carry
+     * either, and dropping them would glue two words. Both break the line.
+     */
+    private function renderRunText(string $text, bool $preserveSpaces = false): string
+    {
+        $xml = '';
+        $chunks = preg_split('/(\r\n|[\r\n\x0B\x0C\t])/', $text, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY);
+
+        foreach ($chunks === false ? [$text] : $chunks as $chunk) {
+            if ($chunk === "\t") {
+                $xml .= '<w:tab/>';
+                continue;
+            }
+
+            if (trim($chunk, "\r\n\x0B\x0C") === '') {
+                $xml .= '<w:br/>';
+                continue;
+            }
+
+            $escaped = $this->escapeXml($chunk);
+            $space = $preserveSpaces || $escaped !== trim($escaped, ' ') ? ' xml:space="preserve"' : '';
+            $xml .= '<w:t' . $space . '>' . $escaped . '</w:t>';
+        }
+
+        return $xml;
     }
 
     private function renderHyperlinkRun(TextRun $run, TextLink $link): string
@@ -760,11 +971,15 @@ class DocxRenderer extends AbstractRenderer
             );
             $attrs .= ' r:id="' . $relId . '"';
 
-            if ($link->getAnchor() !== '') {
-                $attrs .= ' w:anchor="' . $this->escapeXml($this->sanitiseBookmarkName($link->getAnchor())) . '"';
+            // The fragment names a place in the target, not one of the
+            // bookmarks written here: it is kept as it is.
+            $fragment = ltrim($link->getAnchor(), '#');
+
+            if ($fragment !== '') {
+                $attrs .= ' w:anchor="' . $this->escapeXml($fragment) . '"';
             }
         } elseif ($link->getAnchor() !== '') {
-            $attrs .= ' w:anchor="' . $this->escapeXml($this->sanitiseBookmarkName($link->getAnchor())) . '"';
+            $attrs .= ' w:anchor="' . $this->escapeXml($this->bookmarkName($link->getAnchor())) . '"';
         }
 
         if ($link->getTitle() !== '') {
@@ -782,7 +997,7 @@ class DocxRenderer extends AbstractRenderer
                 ->setFontSize($original->getFontSize())
                 ->setBold($original->isBold())
                 ->setItalic($original->isItalic())
-                ->setColor($original->getColor() === '#000000' ? '#0563C1' : $original->getColor())
+                ->setColor((Color::toHex($original->getColor()) ?? '000000') === '000000' ? '#0563C1' : $original->getColor())
                 ->setUnderline(true)
             : TextStyle::make()->setColor('#0563C1')->setUnderline(true);
 
@@ -794,11 +1009,15 @@ class DocxRenderer extends AbstractRenderer
         // <w:rtl/> indique à Word que le contenu est de droite à gauche :
         // sans lui l'arabe et l'hébreu sont posés comme du texte gauche-droite
         // et la ponctuation atterrit du mauvais côté.
-        $parts = $rtl ? '<w:rtl/>' : '';
+        $rtlXml = $rtl ? '<w:rtl/>' : '';
 
         if ($style === null) {
-            return $parts === '' ? '' : '<w:rPr>' . $parts . '</w:rPr>';
+            return $rtlXml === '' ? '' : '<w:rPr>' . $rtlXml . '</w:rPr>';
         }
+
+        // Children in the order Word writes them (ECMA-376 Part 1,
+        // §17.3.2.28): rFonts, b, i, strike, color, sz, u, shd, rtl.
+        $parts = '';
 
         $font = $style->getFontFamily();
         if ($font !== '' && $font !== 'Helvetica') {
@@ -814,22 +1033,15 @@ class DocxRenderer extends AbstractRenderer
             $parts .= '<w:i/><w:iCs/>';
         }
 
-        if ($style->isUnderline()) {
-            $parts .= '<w:u w:val="single"/>';
-        }
-
         if ($style->isStrikethrough()) {
             $parts .= '<w:strike/>';
         }
 
-        if ($style->getHighlight() !== null) {
-            $parts .= '<w:shd w:val="clear" w:color="auto" w:fill="'
-                . $this->escapeXml(ltrim($style->getHighlight(), '#')) . '"/>';
-        }
-
-        $color = ltrim($style->getColor(), '#');
-        if ($color !== '' && strtolower($color) !== '000000') {
-            $parts .= '<w:color w:val="' . $this->escapeXml($color) . '"/>';
+        // ST_HexColor only takes six hexadecimal digits: a value that is
+        // not a colour is left out rather than written as it is.
+        $color = Color::toHex($style->getColor());
+        if ($color !== null && $color !== '000000') {
+            $parts .= '<w:color w:val="' . $color . '"/>';
         }
 
         $size = $style->getFontSize();
@@ -837,6 +1049,17 @@ class DocxRenderer extends AbstractRenderer
             $halfPoints = (int) round($size * 2);
             $parts .= '<w:sz w:val="' . $halfPoints . '"/><w:szCs w:val="' . $halfPoints . '"/>';
         }
+
+        if ($style->isUnderline()) {
+            $parts .= '<w:u w:val="single"/>';
+        }
+
+        $highlight = $style->getHighlight() === null ? null : Color::toHex($style->getHighlight());
+        if ($highlight !== null) {
+            $parts .= '<w:shd w:val="clear" w:color="auto" w:fill="' . $highlight . '"/>';
+        }
+
+        $parts .= $rtlXml;
 
         return $parts === '' ? '' : '<w:rPr>' . $parts . '</w:rPr>';
     }
@@ -847,7 +1070,7 @@ class DocxRenderer extends AbstractRenderer
 
     private function renderTable(Table $table): string
     {
-        $colCount = $table->getColumnCount();
+        $colCount = $this->gridColumnCount($table);
         $colTwips = $this->computeTableColumnTwips($table, $colCount);
 
         $xml = '<w:tbl>';
@@ -871,12 +1094,90 @@ class DocxRenderer extends AbstractRenderer
         }
 
         foreach ($table->getRows() as $row) {
-            $xml .= $this->renderTableRow($row, $colTwips);
+            $xml .= $this->renderTableRow($row, $colTwips, $this->rowSpans($row, $colCount));
         }
 
         $xml .= '</w:tbl>';
 
         return $xml;
+    }
+
+    /**
+     * Number of columns of the table grid. A cell with a colspan covers
+     * several of them, so this is not the number of cells of the longest
+     * row, which is what {@see Table::getColumnCount()} gives.
+     *
+     * The grid is that of the widest row, except when a row owes its width
+     * to a last cell that spans, on its own, more columns than all the
+     * other rows use: `colspan="100%"` (read as 100) or `colspan="10"` over
+     * five columns are usual ways to write "the whole row". Such a cell
+     * stops at the edge of the table instead of adding empty columns to it.
+     *
+     * Rowspans play no part: a row is written with its own cells only, from
+     * the first column on.
+     */
+    private function gridColumnCount(Table $table): int
+    {
+        $longestRow = $table->getColumnCount();
+
+        // As wide as Word accepts, or wider: nothing to add for the spans.
+        if ($longestRow >= self::MAX_TABLE_COLUMNS) {
+            return $longestRow;
+        }
+
+        // Columns it takes for every cell to have one to start in.
+        $needed = 0;
+        $rows = [];
+
+        foreach ($table->getRows() as $row) {
+            $end = 0;
+            $lastSpan = 0;
+
+            foreach ($row->getCells() as $cell) {
+                $needed = max($needed, $end + 1);
+                $lastSpan = max(1, $cell->getColspan());
+                // More columns than a table can have is not a width: the
+                // next cell may start right after this one.
+                $end += $lastSpan > self::MAX_TABLE_COLUMNS ? 1 : $lastSpan;
+            }
+
+            if ($lastSpan > 0 && $lastSpan <= self::MAX_TABLE_COLUMNS) {
+                $rows[] = [min(self::MAX_TABLE_COLUMNS, $end), $lastSpan];
+            }
+        }
+
+        $needed = min(self::MAX_TABLE_COLUMNS, $needed);
+        $columns = 0;
+        sort($rows);
+
+        foreach ($rows as [$end, $lastSpan]) {
+            if ($end >= $needed && ($columns === 0 || $lastSpan <= $columns)) {
+                $columns = $end;
+            }
+        }
+
+        return max($needed, $columns);
+    }
+
+    /**
+     * Grid columns each cell of a row covers: those its colspan asks for,
+     * as long as they leave one to every cell that follows in the row.
+     *
+     * @return list<int<1, max>>
+     */
+    private function rowSpans(TableRow $row, int $colCount): array
+    {
+        $cells = $row->getCells();
+        $free = $colCount - count($cells);
+        $spans = [];
+
+        foreach ($cells as $cell) {
+            $extra = max(0, min($free, $cell->getColspan() - 1));
+            $free -= $extra;
+            $spans[] = 1 + $extra;
+        }
+
+        return $spans;
     }
 
     /**
@@ -888,10 +1189,12 @@ class DocxRenderer extends AbstractRenderer
             return [];
         }
 
-        $contentTwips = self::CONTENT_WIDTH_TWIPS;
+        $contentTwips = $this->contentWidthTwips();
         $widths = $table->getColumnWidths();
 
-        if ($widths === [] || array_sum($widths) <= 0) {
+        // Widths that do not cover the grid (given per cell of a row that
+        // uses colspan, for instance) would leave zero-width columns.
+        if (count($widths) < $colCount || array_sum($widths) <= 0) {
             $share = (int) floor($contentTwips / $colCount);
             /** @var array<int, int> $cols */
             $cols = array_fill(0, $colCount, $share);
@@ -917,8 +1220,9 @@ class DocxRenderer extends AbstractRenderer
 
     /**
      * @param array<int, int> $colTwips
+     * @param list<int<1, max>> $spans grid columns covered by each cell
      */
-    private function renderTableRow(TableRow $row, array $colTwips): string
+    private function renderTableRow(TableRow $row, array $colTwips, array $spans): string
     {
         $xml = '<w:tr>';
 
@@ -927,15 +1231,11 @@ class DocxRenderer extends AbstractRenderer
         }
 
         $colIndex = 0;
-        foreach ($row->getCells() as $cell) {
-            $span = max(1, $cell->getColspan());
-            $cellWidth = 0;
-            for ($i = 0; $i < $span && isset($colTwips[$colIndex + $i]); $i++) {
-                $cellWidth += $colTwips[$colIndex + $i];
-            }
-            $colIndex += $span;
+        foreach (array_values($row->getCells()) as $i => $cell) {
+            $columns = array_slice($colTwips, $colIndex, $spans[$i] ?? 1);
+            $colIndex += count($columns);
 
-            $xml .= $this->renderTableCell($cell, $row->isHeader(), $cellWidth);
+            $xml .= $this->renderTableCell($cell, $row->isHeader(), array_sum($columns), count($columns));
         }
 
         $xml .= '</w:tr>';
@@ -943,7 +1243,7 @@ class DocxRenderer extends AbstractRenderer
         return $xml;
     }
 
-    private function renderTableCell(TableCell $cell, bool $headerRow, int $cellWidthTwips = 0): string
+    private function renderTableCell(TableCell $cell, bool $headerRow, int $cellWidthTwips, int $span): string
     {
         $xml = '<w:tc><w:tcPr>';
 
@@ -951,32 +1251,15 @@ class DocxRenderer extends AbstractRenderer
             $xml .= '<w:tcW w:w="' . $cellWidthTwips . '" w:type="dxa"/>';
         }
 
-        if ($cell->getColspan() > 1) {
-            $xml .= '<w:gridSpan w:val="' . $cell->getColspan() . '"/>';
+        if ($span > 1) {
+            $xml .= '<w:gridSpan w:val="' . $span . '"/>';
         }
 
         $xml .= '</w:tcPr>';
 
-        $hasContent = false;
-
         foreach ($cell->getElements() as $element) {
             if ($element instanceof Paragraph) {
-                if ($headerRow) {
-                    foreach ($element->getRuns() as $run) {
-                        $runStyle = $run->getStyle() ?? TextStyle::make();
-                        if (! $runStyle->isBold()) {
-                            $run->setStyle(TextStyle::make()
-                                ->setFontFamily($runStyle->getFontFamily())
-                                ->setFontSize($runStyle->getFontSize())
-                                ->setColor($runStyle->getColor())
-                                ->setBold()
-                                ->setItalic($runStyle->isItalic())
-                                ->setUnderline($runStyle->isUnderline()));
-                        }
-                    }
-                }
-                $xml .= $this->renderParagraph($element);
-                $hasContent = true;
+                $xml .= $this->renderParagraph($headerRow ? $this->boldParagraph($element) : $element);
                 continue;
             }
 
@@ -984,21 +1267,41 @@ class DocxRenderer extends AbstractRenderer
             // CodeBlock, Bookmark, nested Table, PageBreak) is delegated to
             // the regular block dispatcher — every renderer in this class
             // emits OOXML that is valid inside a <w:tc>.
-            $rendered = $this->renderBlock($element);
-            if ($rendered !== '') {
-                $xml .= $rendered;
-                $hasContent = true;
-            }
+            $xml .= $this->renderBlock($element);
         }
 
-        // OOXML requires every <w:tc> to contain at least one <w:p>.
-        if (! $hasContent) {
+        // The last block of a <w:tc> must be a <w:p>: Word reports the file
+        // as corrupt for an empty cell and for one that ends with a nested
+        // table.
+        if (! str_ends_with($xml, '</w:p>') && ! str_ends_with($xml, '<w:p/>')) {
             $xml .= '<w:p/>';
         }
 
         $xml .= '</w:tc>';
 
         return $xml;
+    }
+
+    /**
+     * The paragraph as a header row shows it: the same runs, in bold. A
+     * copy, because the document being rendered is not ours to restyle.
+     */
+    private function boldParagraph(Paragraph $paragraph): Paragraph
+    {
+        $bold = new Paragraph($paragraph->getStyle());
+
+        foreach ($paragraph->getRuns() as $run) {
+            $style = $run->getStyle();
+
+            $bold->addRun(new TextRun(
+                $run->getText(),
+                ($style === null ? TextStyle::make() : clone $style)->setBold(),
+                $run->getLink(),
+                $run->getFootnote(),
+            ));
+        }
+
+        return $bold;
     }
 
     /* =============================================================
@@ -1022,10 +1325,16 @@ class DocxRenderer extends AbstractRenderer
             $cols = '<w:cols w:num="' . $this->columnCount . '" w:space="' . $space . '"/>';
         }
 
+        $orient = $this->pageWidthTwips > $this->pageHeightTwips ? ' w:orient="landscape"' : '';
+        $marginX = $this->marginTwips($this->pageWidthTwips);
+        $marginY = $this->marginTwips($this->pageHeightTwips);
+        $running = intdiv($marginY, 2);
+
         return '<w:sectPr>'
             . $refs
-            . '<w:pgSz w:w="12240" w:h="15840"/>'
-            . '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+            . '<w:pgSz w:w="' . $this->pageWidthTwips . '" w:h="' . $this->pageHeightTwips . '"' . $orient . '/>'
+            . '<w:pgMar w:top="' . $marginY . '" w:right="' . $marginX . '" w:bottom="' . $marginY . '" w:left="' . $marginX . '"'
+            . ' w:header="' . $running . '" w:footer="' . $running . '" w:gutter="0"/>'
             . $cols
             . '</w:sectPr>';
     }
@@ -1090,7 +1399,7 @@ class DocxRenderer extends AbstractRenderer
                     . '<w:r>' . $rPr . '<w:t>1</w:t></w:r>'
                     . '<w:r>' . $rPr . '<w:fldChar w:fldCharType="end"/></w:r>';
             } else {
-                $runs .= '<w:r>' . $rPr . '<w:t xml:space="preserve">' . $this->escapeXml($token) . '</w:t></w:r>';
+                $runs .= '<w:r>' . $rPr . $this->renderRunText($token, true) . '</w:r>';
             }
         }
 
@@ -1164,7 +1473,7 @@ class DocxRenderer extends AbstractRenderer
 
         $xml .= '<w:style w:type="paragraph" w:styleId="Code">'
               . '<w:name w:val="Code"/><w:basedOn w:val="Normal"/><w:qFormat/>'
-              . '<w:pPr><w:spacing w:before="0" w:after="0"/><w:shd w:val="clear" w:color="auto" w:fill="F3F4F6"/></w:pPr>'
+              . '<w:pPr><w:shd w:val="clear" w:color="auto" w:fill="F3F4F6"/><w:spacing w:before="0" w:after="0"/></w:pPr>'
               . '<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/></w:rPr>'
               . '</w:style>';
 
@@ -1183,17 +1492,26 @@ class DocxRenderer extends AbstractRenderer
         $xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' . "\n";
         $xml .= '<w:numbering xmlns:w="' . self::NS_W . '">';
 
-        $xml .= $this->buildAbstractNum(1, 'bullet');
-        $xml .= $this->buildAbstractNum(2, 'decimal');
+        // All the definitions come before the first <w:num>.
+        $xml .= $this->buildAbstractNum(self::BULLET_ABSTRACT_ID, 'bullet');
+
+        $lastAbstractId = max([self::FIRST_ORDERED_ABSTRACT_ID, ...array_column($this->lists, 'abstractId')]);
+
+        for ($id = self::FIRST_ORDERED_ABSTRACT_ID; $id <= $lastAbstractId; $id++) {
+            $xml .= $this->buildAbstractNum($id, 'decimal');
+        }
 
         foreach ($this->lists as $i => $list) {
             $numId = $i + 1;
-            $abstractId = $list['type'] === ListBlock::STYLE_ORDERED ? 2 : 1;
             $xml .= '<w:num w:numId="' . $numId . '">';
-            $xml .= '<w:abstractNumId w:val="' . $abstractId . '"/>';
+            $xml .= '<w:abstractNumId w:val="' . $list['abstractId'] . '"/>';
 
-            if ($list['type'] === ListBlock::STYLE_ORDERED && $list['start'] !== 1) {
-                $xml .= '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="' . $list['start'] . '"/></w:lvlOverride>';
+            // Always written, on the level the items sit at: numbering
+            // instances that share an abstract definition and carry no
+            // start override continue one another (the second list of a
+            // document would begin at 4).
+            if ($list['start'] !== null) {
+                $xml .= '<w:lvlOverride w:ilvl="' . $list['level'] . '"><w:startOverride w:val="' . $list['start'] . '"/></w:lvlOverride>';
             }
 
             $xml .= '</w:num>';
@@ -1289,6 +1607,8 @@ class DocxRenderer extends AbstractRenderer
             'jpeg' => 'image/jpeg',
             'gif'  => 'image/gif',
             'webp' => 'image/webp',
+            'bmp'  => 'image/bmp',
+            'ico'  => 'image/x-icon',
         ];
         $seen = [];
 
@@ -1298,8 +1618,8 @@ class DocxRenderer extends AbstractRenderer
                 continue;
             }
             $seen[$ext] = true;
-            $mime = $defaults[$ext] ?? $image['mimeType'];
-            $xml .= '<Default Extension="' . $ext . '" ContentType="' . $mime . '"/>';
+            $mime = $defaults[$ext] ?? strtolower($image['mimeType']);
+            $xml .= '<Default Extension="' . $ext . '" ContentType="' . $this->escapeXml($mime) . '"/>';
         }
 
         $xml .= '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>';
@@ -1395,36 +1715,17 @@ class DocxRenderer extends AbstractRenderer
             'image/jpeg', 'image/jpg' => 'jpg',
             'image/gif'  => 'gif',
             'image/webp' => 'webp',
-            'image/bmp'  => 'bmp',
+            'image/bmp', 'image/x-ms-bmp' => 'bmp',
             'image/tiff' => 'tiff',
             'image/svg+xml' => 'svg',
+            'image/avif' => 'avif',
+            'image/vnd.microsoft.icon', 'image/x-icon' => 'ico',
             default      => 'png',
-        };
-    }
-
-    private function detectMime(string $path): ?string
-    {
-        if (function_exists('mime_content_type')) {
-            $mime = @mime_content_type($path);
-            if ($mime !== false) {
-                return $mime;
-            }
-        }
-
-        return match (strtolower(pathinfo($path, PATHINFO_EXTENSION))) {
-            'png'  => 'image/png',
-            'jpg', 'jpeg' => 'image/jpeg',
-            'gif'  => 'image/gif',
-            'webp' => 'image/webp',
-            'bmp'  => 'image/bmp',
-            'tiff' => 'image/tiff',
-            'svg'  => 'image/svg+xml',
-            default => null,
         };
     }
 
     private function escapeXml(string $text): string
     {
-        return htmlspecialchars($text, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        return Xml::escape($text);
     }
 }
