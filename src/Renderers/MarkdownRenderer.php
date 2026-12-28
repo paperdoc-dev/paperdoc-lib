@@ -107,7 +107,11 @@ class MarkdownRenderer extends AbstractRenderer
         }
 
         foreach ($document->getMetadata() as $key => $value) {
-            $data[$key] ??= $value;
+            // Kept for thumbnails: the path of a file of this machine is
+            // nothing to tell the readers of the document.
+            if ($key !== 'source_file') {
+                $data[$key] ??= $value;
+            }
         }
 
         return $data;

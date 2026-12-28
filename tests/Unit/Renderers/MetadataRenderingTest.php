@@ -114,11 +114,28 @@ class MetadataRenderingTest extends TestCase
     public function test_markdown_loose_metadata_bag_still_rendered(): void
     {
         $doc = Document::make('md');
-        $doc->setMetadata('source_file', '/tmp/in.docx');
+        $doc->setMetadata('status', 'draft');
         $doc->openSection()->addParagraph('Body');
 
         $md = (new MarkdownRenderer())->render($doc);
 
-        $this->assertStringContainsString('source_file: /tmp/in.docx', $md);
+        $this->assertStringContainsString('status: draft', $md);
+    }
+
+    public function test_markdown_does_not_tell_the_path_of_the_source_file(): void
+    {
+        $doc = Document::make('md');
+        $doc->setMetadata('source_file', '/srv/uploads/in.docx');
+        $doc->openSection()->addParagraph('Body');
+
+        $this->assertSame('Body', trim((new MarkdownRenderer())->render($doc)), 'No front matter left.');
+
+        $doc->setMetadata('status', 'draft');
+        $md = (new MarkdownRenderer())->render($doc);
+
+        $this->assertStringContainsString('status: draft', $md);
+        $this->assertStringNotContainsString('source_file', $md);
+        $this->assertStringNotContainsString('/srv/uploads', $md);
+        $this->assertSame('/srv/uploads/in.docx', $doc->getMetadata()['source_file'], 'The document still knows it.');
     }
 }

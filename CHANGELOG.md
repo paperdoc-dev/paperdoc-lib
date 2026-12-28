@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > Changes merged into `main` but not yet tagged.
 
+### Security
+
+- **Markdown output no longer tells the path of the source file.** A
+  document opened from a file was written with
+  `source_file: /absolute/path/…` in its front matter. The other formats
+  never had it. `getMetadata()['source_file']` and the JSON of a document,
+  which keep everything, are unchanged.
+
 ## [1.2.0] — 2026-12-28
 
 > **Before upgrading**, read "Changed": some files that used to give an
