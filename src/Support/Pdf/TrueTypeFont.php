@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Paperdoc\Support\Pdf;
 
+use Paperdoc\Exceptions\RendererException;
+use Paperdoc\Support\Text\ArabicShaper;
+
 /**
  * Lecteur de fichier TrueType (.ttf) — juste ce qu'il faut pour embarquer
  * une police dans un PDF en CIDFontType2 / Identity-H.
@@ -20,16 +23,32 @@ namespace Paperdoc\Support\Pdf;
  */
 final class TrueTypeFont
 {
+    /**
+     * Tables lues ici ou par {@see TrueTypeSubset} : d'une police à
+     * contours glyf, le PDF ne reçoit rien d'autre.
+     */
+    private const USED_TABLES = [
+        'head', 'hhea', 'maxp', 'hmtx', 'cmap', 'loca', 'glyf',
+        'OS/2', 'post', 'name', 'cvt ', 'fpgm', 'prep', 'gasp',
+    ];
+
     private string $data;
 
     /** @var array<string, array{offset: int, length: int}> */
     private array $tables = [];
+
+    private int $sfntVersion = 0x00010000;
+
+    private bool $inCollection = false;
 
     /** @var array<int, int> point de code Unicode → identifiant de glyphe */
     private array $cmap = [];
 
     /** @var array<int, int> identifiant de glyphe → chasse en unités de police */
     private array $advances = [];
+
+    /** @var array<int, int> chasses converties en 1000em, au fil des demandes */
+    private array $widths = [];
 
     /** @var array<int, int> identifiant de glyphe → approche gauche */
     private array $leftSideBearings = [];
@@ -52,14 +71,14 @@ final class TrueTypeFont
     private string $postScriptName = 'EmbeddedFont';
 
     /**
-     * @throws \RuntimeException si le fichier n'est pas un TrueType exploitable
+     * @throws RendererException si le fichier n'est pas un TrueType exploitable
      */
     public function __construct(string $fileContent, string $sourceLabel = 'police', int $fontIndex = 0)
     {
         $this->data = $fileContent;
 
         if (strlen($this->data) < 12) {
-            throw new \RuntimeException("Fichier TrueType tronqué : {$sourceLabel}");
+            throw new RendererException("Fichier TrueType tronqué : {$sourceLabel}");
         }
 
         $this->readTableDirectory($sourceLabel, $fontIndex);
@@ -74,18 +93,18 @@ final class TrueTypeFont
     }
 
     /**
-     * @throws \RuntimeException
+     * @throws RendererException
      */
     public static function fromFile(string $filename, int $fontIndex = 0): self
     {
         if (! is_file($filename) || ! is_readable($filename)) {
-            throw new \RuntimeException("Police introuvable ou illisible : {$filename}");
+            throw new RendererException("Police introuvable ou illisible : {$filename}");
         }
 
         $content = file_get_contents($filename);
 
         if ($content === false) {
-            throw new \RuntimeException("Impossible de lire la police : {$filename}");
+            throw new RendererException("Impossible de lire la police : {$filename}");
         }
 
         return new self($content, $filename, $fontIndex);
@@ -107,6 +126,35 @@ final class TrueTypeFont
     }
 
     public function getData(): string { return $this->data; }
+
+    /**
+     * Fichier de police ne contenant que cette face. getData() rend le
+     * fichier lu tel quel : pour une collection c'est le conteneur entier,
+     * qui n'est pas un programme de police qu'un PDF puisse embarquer.
+     *
+     * @throws RendererException si les tables de la face se recouvrent
+     */
+    public function getStandaloneData(): string
+    {
+        if (! $this->inCollection) {
+            return $this->data;
+        }
+
+        // Une face tient dans sa collection. Un répertoire abîmé, lui, peut
+        // désigner des milliers de fois les mêmes octets : on compte donc
+        // chaque table, y compris celles qui partagent un même intervalle.
+        if (array_sum(array_column($this->tables, 'length')) > strlen($this->data)) {
+            throw new RendererException("Collection TrueType corrompue : {$this->postScriptName}");
+        }
+
+        $tables = [];
+
+        foreach ($this->tables as $tag => $entry) {
+            $tables[$tag] = substr($this->data, $entry['offset'], $entry['length']);
+        }
+
+        return SfntWriter::assemble($this->sfntVersion, $tables);
+    }
 
     public function getUnitsPerEm(): int { return $this->unitsPerEm; }
 
@@ -167,10 +215,22 @@ final class TrueTypeFont
 
     /**
      * Identifiant de glyphe d'un point de code, 0 (.notdef) si absent.
+     *
+     * Une police peut avoir une lettre arabe sans ses formes contextuelles,
+     * qu'elle réserve à ses tables GSUB : le glyphe de la lettre tient lieu
+     * de la forme manquante, détaché mais lisible.
      */
     public function glyphForCodepoint(int $codepoint): int
     {
-        return $this->cmap[$codepoint] ?? 0;
+        return $this->cmap[$codepoint] ?? $this->glyphOfBaseLetter($codepoint);
+    }
+
+    private function glyphOfBaseLetter(int $codepoint): int
+    {
+        $letters = ArabicShaper::baseCodepoints($codepoint);
+
+        // Une ligature vaut deux lettres : aucun glyphe seul ne la remplace.
+        return count($letters) === 1 ? $this->cmap[$letters[0]] ?? 0 : 0;
     }
 
     /**
@@ -178,7 +238,7 @@ final class TrueTypeFont
      */
     public function glyphWidth(int $glyphId): int
     {
-        return $this->toThousandths($this->advances[$glyphId] ?? 0);
+        return $this->widths[$glyphId] ??= $this->toThousandths($this->advances[$glyphId] ?? 0);
     }
 
     /**
@@ -205,14 +265,16 @@ final class TrueTypeFont
     public function codepoints(string $text): array
     {
         $codepoints = [];
-        $converted = mb_convert_encoding($text, 'UTF-32BE', 'UTF-8');
-        $len = strlen($converted);
 
-        for ($i = 0; $i + 4 <= $len; $i += 4) {
-            $unpacked = unpack('N', substr($converted, $i, 4));
-
-            if ($unpacked !== false && is_int($unpacked[1])) {
-                $codepoints[] = $unpacked[1];
+        // Par tranches : cette méthode est appelée à chaque mesure, donc à
+        // chaque coupure de ligne envisagée, et un unpack par caractère s'y
+        // paie cher ; un seul pour tout le texte demanderait un second
+        // tableau aussi gros que le résultat.
+        foreach (str_split(mb_convert_encoding($text, 'UTF-32BE', 'UTF-8'), 8192) as $chunk) {
+            foreach (unpack('N*', $chunk) ?: [] as $codepoint) {
+                if (is_int($codepoint)) {
+                    $codepoints[] = $codepoint;
+                }
             }
         }
 
@@ -233,11 +295,11 @@ final class TrueTypeFont
             $numFonts = $this->uint32(8);
 
             if ($numFonts === 0) {
-                throw new \RuntimeException("Collection TrueType vide : {$sourceLabel}");
+                throw new RendererException("Collection TrueType vide : {$sourceLabel}");
             }
 
             if ($fontIndex < 0 || $fontIndex >= $numFonts) {
-                throw new \RuntimeException(sprintf(
+                throw new RendererException(sprintf(
                     'Police %d absente de la collection (%d disponible%s) : %s',
                     $fontIndex,
                     $numFonts,
@@ -247,6 +309,7 @@ final class TrueTypeFont
             }
 
             $base = $this->uint32(12 + $fontIndex * 4);
+            $this->inCollection = true;
         }
 
         $version = $this->uint32($base);
@@ -254,31 +317,59 @@ final class TrueTypeFont
         // 0x00010000 = contours TrueType, 'OTTO' = contours CFF.
         // Les deux exposent les mêmes tables de métriques et de cmap.
         if ($version !== 0x00010000 && $version !== 0x4F54544F && $version !== 0x74727565) {
-            throw new \RuntimeException(
+            throw new RendererException(
                 "Signature de police inconnue : {$sourceLabel}"
             );
         }
 
+        $this->sfntVersion = $version;
         $numTables = $this->uint16($base + 4);
+        $pastTheEnd = [];
 
         for ($i = 0; $i < $numTables; $i++) {
             $entry = $base + 12 + $i * 16;
 
             if ($entry + 16 > strlen($this->data)) {
-                break;
+                throw new RendererException("Fichier TrueType tronqué : {$sourceLabel}");
             }
 
             $tag = substr($this->data, $entry, 4);
+            $offset = $this->uint32($entry + 8);
+            $length = $this->uint32($entry + 12);
 
-            $this->tables[$tag] = [
-                'offset' => $this->uint32($entry + 8),
-                'length' => $this->uint32($entry + 12),
-            ];
+            if ($offset + $length > strlen($this->data)) {
+                $pastTheEnd[] = $tag;
+
+                continue;
+            }
+
+            $this->tables[$tag] = ['offset' => $offset, 'length' => $length];
         }
 
-        foreach (['head', 'hhea', 'maxp', 'hmtx', 'cmap'] as $required) {
-            if (! isset($this->tables[$required])) {
-                throw new \RuntimeException("Table TrueType « {$required} » absente : {$sourceLabel}");
+        // Le répertoire est en tête : un fichier coupé en cours de transfert
+        // l'a toujours au complet, et perd ses contours sans rien dire. Sans
+        // glyf la police est embarquée entière, donc toutes ses tables
+        // comptent ; avec, une table inutilisée peut manquer sans dommage.
+        foreach ($pastTheEnd as $tag) {
+            if (! isset($this->tables['glyf']) || in_array($tag, self::USED_TABLES, true)) {
+                throw new RendererException(sprintf(
+                    'Fichier TrueType tronqué (table « %s ») : %s',
+                    preg_replace('/[^\x20-\x7E]/', '?', $tag),
+                    $sourceLabel,
+                ));
+            }
+        }
+
+        $required = ['head', 'hhea', 'maxp', 'hmtx', 'cmap'];
+
+        // Sans loca, rien ne situe les contours dans glyf.
+        if (isset($this->tables['glyf'])) {
+            $required[] = 'loca';
+        }
+
+        foreach ($required as $tag) {
+            if (! isset($this->tables[$tag])) {
+                throw new RendererException("Table TrueType « {$tag} » absente : {$sourceLabel}");
             }
         }
 
@@ -286,12 +377,12 @@ final class TrueTypeFont
             // CFF2 est le format des polices variables : l'embarquer
             // demanderait d'en figer une instance, ce que PDF ne fait pas.
             if (isset($this->tables['CFF2'])) {
-                throw new \RuntimeException(
+                throw new RendererException(
                     "Police variable (CFF2) non prise en charge, fournir une instance statique : {$sourceLabel}"
                 );
             }
 
-            throw new \RuntimeException(
+            throw new RendererException(
                 "Ni contours TrueType (glyf) ni CFF : {$sourceLabel}"
             );
         }
@@ -366,17 +457,19 @@ final class TrueTypeFont
             $priority = match (true) {
                 $platform === 3 && $encoding === 10 => 3,
                 $platform === 3 && $encoding === 1  => 2,
-                $platform === 0                     => 1,
+                $platform === 0 && $encoding <= 6   => 1,
                 default                             => 0,
             };
 
+            // Un couple plateforme/encodage n'apparaît qu'une fois : c'est
+            // ce qui borne le nombre de sous-tables à lire.
             if ($priority > 0) {
-                $candidates[] = ['priority' => $priority, 'offset' => $offset];
+                $candidates["{$platform}/{$encoding}"] ??= ['priority' => $priority, 'offset' => $offset];
             }
         }
 
         if ($candidates === []) {
-            throw new \RuntimeException("Aucune table cmap Unicode exploitable : {$sourceLabel}");
+            throw new RendererException("Aucune table cmap Unicode exploitable : {$sourceLabel}");
         }
 
         // Fusion, priorité croissante : une sous-table format 12 n'est pas
@@ -391,22 +484,28 @@ final class TrueTypeFont
             $format = $this->uint16($candidate['offset']);
 
             if ($format === 4) {
-                $this->readCmapFormat4($candidate['offset']);
+                $this->readCmapFormat4($candidate['offset'], $sourceLabel);
                 $read++;
             } elseif ($format === 12) {
-                $this->readCmapFormat12($candidate['offset']);
+                $this->readCmapFormat12($candidate['offset'], $sourceLabel);
                 $read++;
             }
         }
 
         if ($read === 0 || $this->cmap === []) {
-            throw new \RuntimeException(
+            throw new RendererException(
                 "Aucune sous-table cmap au format 4 ou 12 : {$sourceLabel}"
             );
         }
     }
 
-    private function readCmapFormat4(int $offset): void
+    /**
+     * Les segments d'une table valide sont disjoints : ensemble, ils ne
+     * couvrent jamais plus de codes que le plan de base n'en compte. Au-delà
+     * la table est corrompue, et la suivre coûterait un temps sans rapport
+     * avec la taille du fichier.
+     */
+    private function readCmapFormat4(int $offset, string $sourceLabel): void
     {
         $segCountX2 = $this->uint16($offset + 6);
         $segCount = intdiv($segCountX2, 2);
@@ -415,6 +514,12 @@ final class TrueTypeFont
         $startCodes  = $endCodes + $segCountX2 + 2;
         $idDeltas    = $startCodes + $segCountX2;
         $idRangeOffs = $idDeltas + $segCountX2;
+
+        if ($idRangeOffs + $segCountX2 > $this->cmapEnd()) {
+            throw new RendererException("Table cmap corrompue : {$sourceLabel}");
+        }
+
+        $budget = 0x10000;
 
         for ($seg = 0; $seg < $segCount; $seg++) {
             $end   = $this->uint16($endCodes + $seg * 2);
@@ -425,6 +530,12 @@ final class TrueTypeFont
 
             if ($start > $end) {
                 continue;
+            }
+
+            $budget -= $end - $start + 1;
+
+            if ($budget < 0) {
+                throw new RendererException("Table cmap corrompue : {$sourceLabel}");
             }
 
             for ($code = $start; $code <= $end && $code !== 0xFFFF; $code++) {
@@ -444,38 +555,56 @@ final class TrueTypeFont
                     }
                 }
 
-                if ($gid !== 0) {
+                if ($gid !== 0 && $gid < $this->numGlyphs) {
                     $this->cmap[$code] = $gid;
                 }
             }
         }
     }
 
-    private function readCmapFormat12(int $offset): void
+    /**
+     * Même borne que pour le format 4, sur l'espace Unicode entier.
+     */
+    private function readCmapFormat12(int $offset, string $sourceLabel): void
     {
         $nGroups = $this->uint32($offset + 12);
 
+        if ($offset + 16 + $nGroups * 12 > $this->cmapEnd()) {
+            throw new RendererException("Table cmap corrompue : {$sourceLabel}");
+        }
+
+        $budget = 0x110000;
+
         for ($g = 0; $g < $nGroups; $g++) {
             $rec = $offset + 16 + $g * 12;
-
-            if ($rec + 12 > strlen($this->data)) {
-                break;
-            }
 
             $start = $this->uint32($rec);
             $end   = $this->uint32($rec + 4);
             $gid   = $this->uint32($rec + 8);
 
-            // Un groupe couvrant tout le plan Unicode ferait exploser la
-            // table : les polices réelles restent bien en deçà.
-            if ($end - $start > 0x10FFFF) {
+            if ($start > $end || $end > 0x10FFFF) {
                 continue;
             }
+
+            $budget -= $end - $start + 1;
+
+            if ($budget < 0) {
+                throw new RendererException("Table cmap corrompue : {$sourceLabel}");
+            }
+
+            // Un groupe numérote ses glyphes à la suite : il ne peut pas en
+            // nommer plus que la police n'en contient.
+            $end = min($end, $start + $this->numGlyphs - 1 - $gid);
 
             for ($code = $start; $code <= $end; $code++) {
                 $this->cmap[$code] = $gid + ($code - $start);
             }
         }
+    }
+
+    private function cmapEnd(): int
+    {
+        return $this->tables['cmap']['offset'] + $this->tables['cmap']['length'];
     }
 
     private function readOs2(): void
@@ -548,7 +677,10 @@ final class TrueTypeFont
                 continue;
             }
 
-            $raw = substr($this->data, $offset, $length);
+            // Un nom PDF ne dépasse pas 127 caractères, soit 254 octets en
+            // UTF-16. Lire plus coûterait cher sans rien apporter : une
+            // table abîmée peut répéter 65 535 fois une chaîne de 64 Ko.
+            $raw = substr($this->data, $offset, min($length, 254));
             $value = $platform === 3
                 ? (mb_convert_encoding($raw, 'UTF-8', 'UTF-16BE') ?: '')
                 : $raw;
@@ -556,7 +688,7 @@ final class TrueTypeFont
             $value = preg_replace('/[^A-Za-z0-9\-]/', '', $value) ?? '';
 
             if ($value !== '') {
-                $this->postScriptName = $value;
+                $this->postScriptName = substr($value, 0, 127);
 
                 return;
             }

@@ -41,9 +41,28 @@ final class PdfStandardSecurity
 
     private function ownerKey(): string
     {
-        $ownerKey = substr(md5($this->padPassword($this->protection->effectiveOwnerPassword()), true), 0, 5);
+        $ownerKey = substr(md5($this->padPassword($this->ownerPassword()), true), 0, 5);
 
         return $this->rc4($ownerKey, $this->padPassword($this->protection->getUserPassword()));
+    }
+
+    /**
+     * Readers disagree on the bytes of a non-ASCII password: the RC4
+     * handlers call for PDFDocEncoding (MuPDF), but some hash what the
+     * user typed as UTF-8 (poppler, Ghostscript). The user entry keeps
+     * the UTF-8 bytes; when no owner password was chosen the owner entry
+     * repeats the user password anyway, so it carries the other form and
+     * the same password opens the file in both kinds of reader.
+     */
+    private function ownerPassword(): string
+    {
+        if ($this->protection->getOwnerPassword() !== '') {
+            return $this->protection->getOwnerPassword();
+        }
+
+        $userPassword = $this->protection->getUserPassword();
+
+        return PdfDocEncoding::encode($userPassword) ?? $userPassword;
     }
 
     private function documentKey(): string

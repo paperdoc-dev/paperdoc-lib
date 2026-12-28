@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Paperdoc\Support\Pdf;
 
+use Paperdoc\Exceptions\RendererException;
+
 /**
  * Reconstruit un fichier TrueType ne contenant que les glyphes employés.
  *
@@ -55,15 +57,18 @@ final class TrueTypeSubset
      *
      * @param array<int, int> $glyphMap ancien identifiant → nouveau
      * @return array<int, int> la correspondance complétée
+     * @throws RendererException si les contours de la police se chevauchent
      */
     public function closeOverComponents(array $glyphMap): array
     {
         $queue = array_keys($glyphMap);
+        $read = 0;
 
-        while ($queue !== []) {
-            $oldGid = array_shift($queue);
+        for ($i = 0; isset($queue[$i]); $i++) {
+            $data = $this->glyphData($queue[$i]);
+            $this->assertWithinGlyf($read += strlen($data));
 
-            foreach ($this->componentsOf($oldGid) as $component) {
+            foreach ($this->componentsOf($data) as $component) {
                 if (isset($glyphMap[$component])) {
                     continue;
                 }
@@ -78,6 +83,7 @@ final class TrueTypeSubset
 
     /**
      * @param array<int, int> $glyphMap ancien identifiant → nouveau, déjà complété
+     * @throws RendererException si les contours de la police se chevauchent
      */
     public function build(array $glyphMap): string
     {
@@ -89,9 +95,11 @@ final class TrueTypeSubset
         $loca = [0];
         $advances = [];
         $bearings = [];
+        $read = 0;
 
         foreach ($byNewGid as $oldGid) {
             $data = $this->glyphData($oldGid);
+            $this->assertWithinGlyf($read += strlen($data));
 
             if ($data !== '' && $this->isComposite($data)) {
                 $data = $this->renumberComponents($data, $glyphMap);
@@ -125,7 +133,7 @@ final class TrueTypeSubset
             }
         }
 
-        return $this->assemble($tables);
+        return SfntWriter::assemble(0x00010000, $tables);
     }
 
     /* =============================================================
@@ -175,6 +183,18 @@ final class TrueTypeSubset
         return substr($this->glyf, $start, $end - $start);
     }
 
+    /**
+     * Les contours d'une police valide ne se chevauchent pas : pris une
+     * fois chacun, ils ne peuvent pas peser plus que la table glyf. Une
+     * loca abîmée, elle, peut faire de chaque glyphe la table entière.
+     */
+    private function assertWithinGlyf(int $bytes): void
+    {
+        if ($bytes > strlen($this->glyf)) {
+            throw new RendererException("Table loca corrompue : {$this->font->getPostScriptName()}");
+        }
+    }
+
     private function isComposite(string $glyphData): bool
     {
         if (strlen($glyphData) < 2) {
@@ -195,17 +215,15 @@ final class TrueTypeSubset
      *
      * @return int[]
      */
-    private function componentsOf(int $glyphId): array
+    private function componentsOf(string $data): array
     {
-        $data = $this->glyphData($glyphId);
-
         if (! $this->isComposite($data)) {
             return [];
         }
 
         $components = [];
 
-        foreach ($this->walkComponents($data) as [$offset, $componentGid]) {
+        foreach ($this->walkComponents($data) as $componentGid) {
             $components[] = $componentGid;
         }
 
@@ -219,9 +237,13 @@ final class TrueTypeSubset
      */
     private function renumberComponents(string $data, array $glyphMap): string
     {
-        foreach ($this->walkComponents($data) as [$offset, $componentGid]) {
+        foreach ($this->walkComponents($data) as $offset => $componentGid) {
             $new = $glyphMap[$componentGid] ?? 0;
-            $data = substr_replace($data, pack('n', $new), $offset, 2);
+
+            // Octet par octet, sur place : substr_replace() recopierait tout
+            // le glyphe à chaque composant.
+            $data[$offset] = chr(($new >> 8) & 0xFF);
+            $data[$offset + 1] = chr($new & 0xFF);
         }
 
         return $data;
@@ -230,11 +252,10 @@ final class TrueTypeSubset
     /**
      * Parcourt les composants d'un glyphe composite.
      *
-     * @return list<array{int, int}> [décalage du champ glyphIndex, identifiant]
+     * @return \Generator<int, int> décalage du champ glyphIndex → identifiant
      */
-    private function walkComponents(string $data): array
+    private function walkComponents(string $data): \Generator
     {
-        $result = [];
         $position = 10; // après numberOfContours et la boîte englobante
         $length = strlen($data);
 
@@ -246,7 +267,8 @@ final class TrueTypeSubset
             }
 
             $flags = $header['flags'];
-            $result[] = [$position + 2, $header['glyphIndex']];
+
+            yield $position + 2 => $header['glyphIndex'];
 
             $position += 4;
             $position += ($flags & self::COMPOSITE_ARGS_ARE_WORDS) !== 0 ? 4 : 2;
@@ -263,8 +285,6 @@ final class TrueTypeSubset
                 break;
             }
         }
-
-        return $result;
     }
 
     /* =============================================================
@@ -329,64 +349,5 @@ final class TrueTypeSubset
         }
 
         return $loca;
-    }
-
-    /**
-     * @param array<string, string> $tables
-     */
-    private function assemble(array $tables): string
-    {
-        ksort($tables);
-
-        $count = count($tables);
-        $searchRange = 1;
-        $entrySelector = 0;
-
-        while ($searchRange * 2 <= $count) {
-            $searchRange *= 2;
-            $entrySelector++;
-        }
-
-        $searchRange *= 16;
-
-        $header = pack('N', 0x00010000)
-            . pack('n', $count)
-            . pack('n', $searchRange)
-            . pack('n', $entrySelector)
-            . pack('n', $count * 16 - $searchRange);
-
-        $directory = '';
-        $body = '';
-        $offset = 12 + $count * 16;
-
-        foreach ($tables as $tag => $data) {
-            $padded = $data . str_repeat("\x00", (4 - (strlen($data) % 4)) % 4);
-
-            $directory .= substr(str_pad($tag, 4), 0, 4)
-                . pack('N', $this->checksum($padded))
-                . pack('N', $offset)
-                . pack('N', strlen($data));
-
-            $body .= $padded;
-            $offset += strlen($padded);
-        }
-
-        return $header . $directory . $body;
-    }
-
-    private function checksum(string $data): int
-    {
-        $sum = 0;
-        $length = strlen($data);
-
-        for ($i = 0; $i + 4 <= $length; $i += 4) {
-            $unpacked = unpack('N', substr($data, $i, 4));
-
-            if ($unpacked !== false && is_int($unpacked[1])) {
-                $sum = ($sum + $unpacked[1]) & 0xFFFFFFFF;
-            }
-        }
-
-        return $sum;
     }
 }

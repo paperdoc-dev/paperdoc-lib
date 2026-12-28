@@ -50,12 +50,16 @@ final class Bidi
 
     /**
      * Détection rapide d'un caractère droite-à-gauche, écritures et
-     * chiffres arabes compris.
+     * chiffres arabes compris. La marque droite-à-gauche (U+200F) en fait
+     * partie : elle peut être le seul caractère fort de ce sens.
      */
-    private const RTL_SCAN = '/[\p{Arabic}\p{Hebrew}\p{Syriac}\p{Thaana}\p{Nko}\p{Samaritan}\p{Mandaic}\p{Adlam}]/u';
+    private const RTL_SCAN = '/[\p{Arabic}\p{Hebrew}\p{Syriac}\p{Thaana}\p{Nko}\p{Samaritan}\p{Mandaic}\p{Adlam}\x{200F}]/u';
 
     /** Parenthèses ouvrantes, pour l'appariement de la règle BD16. */
     private const OPENING = [0x0028, 0x005B, 0x007B, 0x2045, 0x207D, 0x208D, 0x2308, 0x230A, 0x2329, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0xFF3B, 0xFF5B];
+
+    /** Octets décodés à la fois en cherchant le premier caractère fort. */
+    private const SCAN_LENGTH = 16;
 
     /**
      * Réordonne le texte de l'ordre logique vers l'ordre visuel.
@@ -110,6 +114,65 @@ final class Bidi
         }
 
         return self::toUtf8($visual);
+    }
+
+    /**
+     * Sens d'un paragraphe selon les règles P2/P3 : celui de son premier
+     * caractère fort.
+     *
+     * Un texte découpé en lignes doit être réordonné ligne par ligne avec
+     * le sens du paragraphe entier — à passer tel quel à reorder(). Laisser
+     * chaque ligne le redéduire retourne celles qui commencent par un mot
+     * de l'autre sens.
+     *
+     * @return bool|null true = droite-à-gauche, false = gauche-à-droite,
+     *                   null = aucun caractère fort
+     */
+    public static function paragraphDirection(string $text): ?bool
+    {
+        $length = strlen($text);
+
+        // Tout paragraphe rendu passe ici, latin compris, et sa première
+        // lettre suffit presque toujours : le décoder en entier coûterait
+        // cinquante fois sa taille en mémoire.
+        for ($start = 0; $start < $length; $start = $end) {
+            $end = self::characterStart($text, $start + self::SCAN_LENGTH);
+
+            foreach (self::codepoints(substr($text, $start, $end - $start)) as $codepoint) {
+                $class = BidiClass::of($codepoint);
+
+                if ($class === BidiClass::L) {
+                    return false;
+                }
+
+                if ($class === BidiClass::R || $class === BidiClass::AL) {
+                    return true;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Position où couper un texte UTF-8 sans séparer les octets d'un
+     * caractère : $position, ou jusqu'à trois octets avant.
+     */
+    private static function characterStart(string $text, int $position): int
+    {
+        if ($position >= strlen($text)) {
+            return strlen($text);
+        }
+
+        for ($start = $position; $start > $position - 4; $start--) {
+            if ((ord($text[$start]) & 0xC0) !== 0x80) {
+                return $start;
+            }
+        }
+
+        // Quatre octets de continuation à la suite : aucun caractère n'en
+        // compte autant, celui de $position est isolé.
+        return $position;
     }
 
     /**
@@ -489,19 +552,9 @@ final class Bidi
      */
     private static function codepoints(string $text): array
     {
-        $result = [];
-        $converted = mb_convert_encoding($text, 'UTF-32BE', 'UTF-8');
-        $length = strlen($converted);
+        $unpacked = unpack('N*', mb_convert_encoding($text, 'UTF-32BE', 'UTF-8'));
 
-        for ($i = 0; $i + 4 <= $length; $i += 4) {
-            $unpacked = unpack('N', substr($converted, $i, 4));
-
-            if ($unpacked !== false && is_int($unpacked[1])) {
-                $result[] = $unpacked[1];
-            }
-        }
-
-        return $result;
+        return $unpacked === false ? [] : array_values(array_filter($unpacked, 'is_int'));
     }
 
     /**
