@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Paperdoc\Document\Style;
 
-use Paperdoc\Factory\DocumentHydrator;
+use Paperdoc\Factory\Payload;
 
 final class PdfProtection implements \JsonSerializable
 {
@@ -28,12 +28,12 @@ final class PdfProtection implements \JsonSerializable
     public static function fromArray(array $data): static
     {
         return new static(
-            DocumentHydrator::asString($data['userPassword'] ?? null),
-            DocumentHydrator::asString($data['ownerPassword'] ?? null),
-            DocumentHydrator::asBool($data['allowPrint'] ?? null, true),
-            DocumentHydrator::asBool($data['allowCopy'] ?? null, true),
-            DocumentHydrator::asBool($data['allowModify'] ?? null, true),
-            DocumentHydrator::asBool($data['allowAnnotate'] ?? null, true),
+            Payload::string($data, 'userPassword', ''),
+            Payload::string($data, 'ownerPassword', ''),
+            Payload::bool($data, 'allowPrint', true),
+            Payload::bool($data, 'allowCopy', true),
+            Payload::bool($data, 'allowModify', true),
+            Payload::bool($data, 'allowAnnotate', true),
         );
     }
 

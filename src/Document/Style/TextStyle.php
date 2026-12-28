@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Paperdoc\Document\Style;
 
 use Paperdoc\Contracts\StyleInterface;
+use Paperdoc\Support\Color;
 
 final class TextStyle implements StyleInterface, \JsonSerializable
 {
@@ -88,17 +89,15 @@ final class TextStyle implements StyleInterface, \JsonSerializable
     }
 
     /**
+     * The text colour as components for renderers that need numbers.
+     * Accepts what {@see Color} reads (`#RRGGBB`, `#RGB`, `rgb()`, CSS
+     * names); anything else is black.
+     *
      * @return array{float, float, float} RGB values 0..1
      */
     public function getColorRgb(): array
     {
-        $hex = ltrim($this->color, '#');
-
-        return [
-            hexdec(substr($hex, 0, 2)) / 255,
-            hexdec(substr($hex, 2, 2)) / 255,
-            hexdec(substr($hex, 4, 2)) / 255,
-        ];
+        return Color::toRgb($this->color) ?? [0.0, 0.0, 0.0];
     }
 
     public function getPdfFontName(): string

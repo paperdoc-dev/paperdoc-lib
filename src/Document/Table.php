@@ -84,13 +84,39 @@ final class Table implements BlockElementInterface, \JsonSerializable
      |------------------------------------------------------------- */
 
     /**
+     * Seul le rapport entre les largeurs compte : les renderers les divisent
+     * par leur somme. Des largeurs inutilisables (somme nulle ou infinie)
+     * équivalent donc à aucune largeur, soit des colonnes égales.
+     *
+     * Les chaînes "30" et "30%" valent 30 ; toute autre valeur qui n'est pas
+     * un nombre vaut 0, comme une largeur négative.
+     *
      * @param float[] $widths Pourcentages (ex: [30, 40, 30])
      */
     public function setColumnWidths(array $widths): static
     {
-        $this->columnWidths = $widths;
+        $widths = array_map(self::toWidth(...), $widths);
+        $total  = array_sum($widths);
+
+        $this->columnWidths = $total > 0.0 && is_finite($total) ? $widths : [];
 
         return $this;
+    }
+
+    private static function toWidth(mixed $width): int|float
+    {
+        if (is_string($width)) {
+            $width = (float) $width;
+        }
+
+        if (! is_int($width) && ! is_float($width)) {
+            return 0.0;
+        }
+
+        // Pas de max() : pour NAN, son résultat dépend de la version de PHP.
+        // NAN n'est pas inférieur à 0 : il est gardé et rend la somme
+        // inutilisable.
+        return $width < 0 ? 0.0 : $width;
     }
 
     /** @return float[] */

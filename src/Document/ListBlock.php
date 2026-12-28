@@ -132,7 +132,7 @@ final class ListBlock implements BlockElementInterface, \JsonSerializable
             'items' => $this->items,
         ];
 
-        if ($this->style === self::STYLE_ORDERED && $this->start !== 1) {
+        if ($this->start !== 1) {
             $result['start'] = $this->start;
         }
 

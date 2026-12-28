@@ -9,28 +9,46 @@ use Paperdoc\Parsers\{CsvParser, DocParser, DocxParser, HtmlParser, MarkdownPars
 
 class ParserFactory
 {
-    /** @var ParserInterface[] */
-    private static array $parsers = [];
+    /**
+     * Extensions getSupportedExtensions() asks the parsers about: the ones
+     * the built-in parsers read, then the other formats the library has a
+     * name for, which only a registered parser can read.
+     */
+    private const KNOWN_EXTENSIONS = [
+        'html', 'htm', 'csv', 'tsv', 'docx', 'doc', 'pdf', 'md', 'markdown', 'mkd', 'mdown',
+        'xlsx', 'xls', 'pptx', 'ppt',
+        'odt', 'ods', 'odp', 'rtf', 'txt',
+    ];
 
-    /** @return ParserInterface[] */
+    /** @var list<ParserInterface> registered parsers, the latest first */
+    private static array $custom = [];
+
+    /** @var list<ParserInterface>|null built-in parsers, created by the first lookup */
+    private static ?array $builtIn = null;
+
+    /**
+     * Registered parsers come first, whether they were registered before or
+     * after the first lookup: like registerRenderer(), registerParser()
+     * replaces a built-in for the extensions the new parser supports.
+     *
+     * @return list<ParserInterface>
+     */
     private static function getParsers(): array
     {
-        if (empty(self::$parsers)) {
-            self::$parsers = [
-                new HtmlParser(),
-                new CsvParser(),
-                new DocxParser(),
-                new DocParser(),
-                new PdfParser(),
-                new MarkdownParser(),
-                new XlsxParser(),
-                new XlsParser(),
-                new PptxParser(),
-                new PptParser(),
-            ];
-        }
+        self::$builtIn ??= [
+            new HtmlParser(),
+            new CsvParser(),
+            new DocxParser(),
+            new DocParser(),
+            new PdfParser(),
+            new MarkdownParser(),
+            new XlsxParser(),
+            new XlsParser(),
+            new PptxParser(),
+            new PptParser(),
+        ];
 
-        return self::$parsers;
+        return [...self::$custom, ...self::$builtIn];
     }
 
     /**
@@ -38,7 +56,20 @@ class ParserFactory
      */
     public static function getParser(string $filename): ParserInterface
     {
-        $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        return self::getParserForExtension(pathinfo($filename, PATHINFO_EXTENSION));
+    }
+
+    /**
+     * The parser of a format named by its extension, for a file whose own
+     * name does not tell it (an upload stored as `/tmp/phpAbC123`).
+     *
+     * @param string $extension with or without its leading dot
+     *
+     * @throws \InvalidArgumentException
+     */
+    public static function getParserForExtension(string $extension): ParserInterface
+    {
+        $extension = strtolower(ltrim($extension, '.'));
 
         foreach (self::getParsers() as $parser) {
             if ($parser->supports($extension)) {
@@ -51,24 +82,30 @@ class ParserFactory
 
     public static function registerParser(ParserInterface $parser): void
     {
-        self::$parsers[] = $parser;
+        array_unshift(self::$custom, $parser);
     }
 
     /**
+     * The known extensions at least one parser supports. A parser can only
+     * be asked about a given extension: one registered for an extension of
+     * its own is used by getParser() but does not show here.
+     *
      * @return string[]
      */
     public static function getSupportedExtensions(): array
     {
+        $parsers = self::getParsers();
         $extensions = [];
 
-        foreach (self::getParsers() as $parser) {
-            foreach (['html', 'htm', 'csv', 'tsv', 'docx', 'doc', 'pdf', 'md', 'markdown', 'xlsx', 'xls', 'pptx', 'ppt'] as $ext) {
-                if ($parser->supports($ext)) {
-                    $extensions[] = $ext;
+        foreach (self::KNOWN_EXTENSIONS as $extension) {
+            foreach ($parsers as $parser) {
+                if ($parser->supports($extension)) {
+                    $extensions[] = $extension;
+                    break;
                 }
             }
         }
 
-        return array_unique($extensions);
+        return $extensions;
     }
 }

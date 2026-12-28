@@ -26,6 +26,12 @@ class DocumentFactory
         'ppt'      => PptRenderer::class,
     ];
 
+    /**
+     * Second names the parsers read a format under. `tsv` is not one of
+     * them: CsvRenderer separates the values with commas by default.
+     */
+    private const ALIASES = ['htm' => 'html', 'mkd' => 'md', 'mdown' => 'md'];
+
     public static function createDocument(Format|string $format, string $title = ''): DocumentInterface
     {
         return new Document(self::normalizeFormat($format), $title);
@@ -43,11 +49,14 @@ class DocumentFactory
     {
         $format = self::normalizeFormat($format);
 
-        if (! isset(self::$renderers[$format])) {
+        // A renderer registered under the alias itself comes first.
+        $renderer = self::$renderers[$format] ?? self::$renderers[self::ALIASES[$format] ?? ''] ?? null;
+
+        if ($renderer === null) {
             throw new \InvalidArgumentException("Format non supporté : {$format}");
         }
 
-        return new (self::$renderers[$format])();
+        return new $renderer();
     }
 
     /**
